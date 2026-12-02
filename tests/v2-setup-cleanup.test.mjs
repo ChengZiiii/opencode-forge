@@ -94,7 +94,7 @@ test("v2 setup cleanup awaits Promise registrations and best-effort async dispos
     }
   }
   const cleanup = await v2Setup(mock.ctx)
-  assert.deepEqual(attempted, ["prompt", "context", "compaction", "experimental.idle"])
+  assert.deepEqual(attempted, ["prompt", "experimental.model.resolve", "context", "compaction", "experimental.idle"])
   let settled = false
   const cleaning = cleanup().then(() => { settled = true })
   assert.ok(mock.state.subscriptions.every((s) => s.closed), "event abort does not wait for async hook disposal")
@@ -102,7 +102,7 @@ test("v2 setup cleanup awaits Promise registrations and best-effort async dispos
   assert.equal(settled, false)
   finishDispose()
   await cleaning
-  assert.deepEqual(disposed.sort(), ["compaction", "experimental.idle"])
+  assert.deepEqual(disposed.sort(), ["compaction", "experimental.idle", "experimental.model.resolve"])
 })
 
 test("event cleanup awaits iterator.return, including repeated cleanup while closing", async () => {

@@ -241,21 +241,6 @@ var PRIMARY_ONLY_WORKER_TOOLS = [
   "forge_sync"
 ];
 
-// src/roster-compile.ts
-var NATIVE_TOOL_VOCAB = {
-  dispatchTool: "subagent",
-  shell: "shell",
-  question: "question",
-  grep: "grep",
-  glob: "glob",
-  taskKey: "task",
-  shellChannel: "execute",
-  legacyShellKeys: ["shell", "bash"],
-  mutatingFamily: [...MUTATING_TOOLS],
-  primaryOnly: [...PRIMARY_ONLY_WORKER_TOOLS]
-};
-var VARIANT_DEPTH_WORDS = ["low", "medium", "high"];
-
 // src/model-catalog.ts
 function normalizeCatalog(raw) {
   const findings = [];
@@ -271,20 +256,36 @@ function normalizeCatalog(raw) {
     }
     const rec = row;
     const providerID = typeof rec.providerID === "string" && rec.providerID ? rec.providerID : typeof rec.provider === "string" && rec.provider ? rec.provider : null;
-    const modelID = typeof rec.modelID === "string" && rec.modelID ? rec.modelID : typeof rec.id === "string" && rec.id ? rec.id : null;
-    if (!providerID || !modelID) {
+    let modelID = null;
+    let compositeProvider = null;
+    if (typeof rec.id === "string" && rec.id) {
+      if (rec.id.includes("/") && !providerID) {
+        const slash = rec.id.indexOf("/");
+        compositeProvider = rec.id.slice(0, slash);
+        modelID = rec.id.slice(slash + 1);
+      } else {
+        modelID = rec.id;
+      }
+    } else if (typeof rec.modelID === "string" && rec.modelID) {
+      modelID = rec.modelID;
+    }
+    const effectiveProvider = providerID ?? compositeProvider;
+    if (!effectiveProvider || !modelID) {
       findings.push(`catalog: skipped a model row missing provider/model identity (${JSON.stringify(Object.keys(rec))})`);
       continue;
     }
-    const key = `${providerID}/${modelID}`;
+    const key = `${effectiveProvider}/${modelID}`;
     if (seen.has(key))
       continue;
     seen.add(key);
+    const { variants, settings, bodies } = normalizeVariants(rec.variants);
     models.push({
-      providerID,
+      providerID: effectiveProvider,
       modelID,
       label: typeof rec.name === "string" && rec.name ? rec.name : key,
-      variants: normalizeVariants(rec.variants),
+      variants,
+      variantSettings: settings,
+      variantBodies: bodies,
       status: typeof rec.status === "string" ? rec.status : null,
       enabled: typeof rec.enabled === "boolean" ? rec.enabled : null,
       availability: "unverified"
@@ -295,13 +296,33 @@ function normalizeCatalog(raw) {
   return { models, findings };
 }
 function normalizeVariants(v) {
+  const settings = {};
+  const bodies = {};
   if (Array.isArray(v)) {
-    return v.map((entry) => typeof entry === "string" ? entry : entry !== null && typeof entry === "object" && typeof entry.id === "string" ? entry.id : null).filter((id) => id !== null);
+    const variants = v.map((entry) => {
+      if (typeof entry === "string")
+        return entry;
+      if (entry !== null && typeof entry === "object") {
+        const rec = entry;
+        if (typeof rec.id === "string" && rec.id) {
+          if (rec.settings !== undefined)
+            settings[rec.id] = rec.settings;
+          if (rec.body !== undefined)
+            bodies[rec.id] = rec.body;
+          return rec.id;
+        }
+      }
+      return null;
+    }).filter((id) => id !== null);
+    return { variants, settings, bodies };
   }
   if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-    return Object.keys(v);
+    const variants = Object.keys(v);
+    for (const [id, value] of Object.entries(v))
+      settings[id] = value;
+    return { variants, settings, bodies };
   }
-  return [];
+  return { variants: [], settings, bodies };
 }
 var catalogLookup = (models) => (providerID, modelID) => models.find((m) => m.providerID === providerID && m.modelID === modelID);
 function levelSupportFor(model, thoughtLevel) {
@@ -317,9 +338,16 @@ function levelSupportFor(model, thoughtLevel) {
   }
   return { supported: false, word, unverified: true, note: `"${word}" is not among the observed variants [${model.variants.join(", ")}] — usable under existing Forge depth semantics, but unverified by the catalog` };
 }
-function isVariantDepthWord(word) {
-  return VARIANT_DEPTH_WORDS.includes(word);
+var LEGACY_OFFLINE_VARIANTS = ["low", "medium", "high"];
+function splitModelVariant(raw) {
+  const at = raw.indexOf("#");
+  if (at < 0)
+    return { base: raw };
+  return { base: raw.slice(0, at), embeddedVariant: raw.slice(at + 1) };
 }
+
+// src/dispatch-depth.ts
+var META_DEPTHS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 // src/tui/catalog.ts
 function catalogFromRows(raw) {
@@ -375,13 +403,13 @@ function levelOptions(model, customValue) {
       });
     }
   }
-  for (const word of ["none", "low", "medium", "high", "max"]) {
+  for (const word of META_DEPTHS) {
     if (model !== undefined && model.variants.some((v) => v.toLowerCase() === word))
       continue;
     options.push({
       title: word,
       value: `level:${word}`,
-      description: model === undefined ? "canonical depth word — target model unknown, level unverified" : model.variants.length === 0 ? `canonical depth word — model exposes no variant metadata; ${isVariantDepthWord(word) ? "compiles into the model string" : "rides per-spawn chat.params"}` : `not among the observed variants — usable under Forge depth semantics, unverified by the catalog`,
+      description: model === undefined ? "canonical depth word — target model unknown, level unverified" : model.variants.length === 0 ? `canonical depth word — model exposes no variant metadata; unverified (${LEGACY_OFFLINE_VARIANTS.includes(word) ? "compiles into the model string offline" : "rides per-spawn chat.params; host UI may show Default"})` : `not among the observed variants — unverified; rides per-spawn chat.params (host UI may show Default without a native variant)`,
       category: "Canonical depth words"
     });
   }
@@ -655,7 +683,8 @@ function rebaseUpdateDraft(pending, freshDef) {
 function levelVerdictAfterModelChange(draft, catalog) {
   if (draft.mode !== "pinned" || !draft.model || !draft.thoughtLevel || !draft.model.includes("/"))
     return null;
-  const [providerID, modelID] = splitModelId(draft.model);
+  const [providerID, rawModelID] = splitModelId(draft.model);
+  const { base: modelID } = splitModelVariant(rawModelID);
   const verdict = levelSupportFor(catalog.lookup(providerID, modelID), draft.thoughtLevel);
   return verdict.supported ? { needsReconfirmation: false, note: `"${draft.thoughtLevel}" is an observed variant of ${draft.model}` } : { needsReconfirmation: true, note: verdict.note };
 }
@@ -1277,7 +1306,8 @@ function createForgeConfigEditor(deps) {
     return true;
   }
   async function pickLevel(model, currentLevel) {
-    const catalogModel = model && model.includes("/") ? state.catalog.lookup(...splitModelId(model)) : undefined;
+    const lookupBase = model === undefined ? "" : splitModelVariant(model).base;
+    const catalogModel = lookupBase.includes("/") ? state.catalog.lookup(...splitModelId(lookupBase)) : undefined;
     if (state.catalog.known === false)
       inform("The host model catalog is unavailable — level support cannot be verified; choices are labelled unverified.", "warning");
     for (;; ) {
@@ -1287,7 +1317,7 @@ function createForgeConfigEditor(deps) {
       if (picked === undefined)
         return;
       if (picked === CUSTOM_LEVEL_VALUE) {
-        const custom = await ui.prompt({ title: "Custom reasoning level (canonical: none|low|medium|high|max, or a native level name)", placeholder: currentLevel ?? "e.g. ultrathought" });
+        const custom = await ui.prompt({ title: "Custom reasoning level (canonical: none|minimal|low|medium|high|xhigh|max, or a native level name)", placeholder: currentLevel ?? "e.g. ultrathought" });
         if (custom === undefined || custom.trim() === "")
           continue;
         return custom.trim().toLowerCase();
@@ -1324,7 +1354,7 @@ function createForgeConfigEditor(deps) {
         const trimmed = manual.trim();
         if (trimmed.includes("/") && !trimmed.startsWith("/") && !trimmed.endsWith("/")) {
           model = trimmed;
-          if (state.catalog.lookup(...splitModelId(model)) === undefined) {
+          if (state.catalog.lookup(...splitModelId(splitModelVariant(model).base)) === undefined) {
             inform(`${model} is absent from the observed catalog — preserved as an unverified identity.`, "warning");
           }
           break;

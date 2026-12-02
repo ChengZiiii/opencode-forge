@@ -52,6 +52,11 @@ async function init(dir) {
 const readerOf = (records) => ({ session: { get: async ({ path }) => records.get(path?.id) } })
 // The REAL v2 tool-context shape (W6a): it carries NO directory.
 const realCtx = (sessionID) => ({ sessionID, agent: "forge", messageID: "msg_1", id: "call_1" })
+// review round 4 (W6a field reality): the v2 host session domain is strictly
+// flat {sessionID}, so an anchor is handed to the resolver through the
+// production adapter (v2AnchorClient) — a raw ctx.session would silently
+// miss every record (the walk speaks the v1 {path:{id}} shape).
+const anchorOf = (ctx) => surface.v2AnchorClient(ctx)
 // A registered core that binds the calling session first, then refuses for an
 // unrelated reason (no goal exists) — the binding is what is under test.
 const bindVia = (state, sessionID) => assert.rejects(state.tools.get("goal_check").execute({}, realCtx(sessionID)), /No live goal/)
@@ -72,10 +77,10 @@ test("A1: no in-memory binding + the host record names a directory → THAT dire
   const third = await init(mk("forge-anchor-a1-third-"))
   const sid2 = "ses-a1-after-third"
   third.state.sessionRecords.set(sid2, { sessionID: sid2, location: { directory: dirA } })
-  const direct = await surface.resolveToolContext(realCtx(sid2), { session: third.ctx.session })
+  const direct = await surface.resolveToolContext(realCtx(sid2), anchorOf(third.ctx))
   assert.equal(direct.context.worktree, dirA)
   assert.equal(direct.defaultDirectory, null, "the default was not used")
-  const still = await surface.resolveToolContext(realCtx(sid), { session: third.ctx.session })
+  const still = await surface.resolveToolContext(realCtx(sid), anchorOf(third.ctx))
   assert.equal(still.context.worktree, dirA)
   assert.equal(still.defaultDirectory, null)
 })
@@ -139,12 +144,12 @@ test("A3: the host gives nothing → the plugin default, and the tool result NAM
 
   await bindVia(latest.state, "ses-a3-bind")
   assert.equal(surface.worktreeOf("ses-a3-bind"), dirB, "the default is still the last resort")
-  const direct = await surface.resolveToolContext(realCtx("ses-a3-direct"), latest.ctx.session ? { session: latest.ctx.session } : undefined)
+  const direct = await surface.resolveToolContext(realCtx("ses-a3-direct"), latest.ctx.session ? anchorOf(latest.ctx) : undefined)
   assert.equal(direct.context.worktree, dirB)
   assert.equal(direct.defaultDirectory, dirB, "and it is reported")
 
   // A host that passes the directory in the context never reports a default.
-  const explicit = await surface.resolveToolContext({ sessionID: "ses-a3-explicit", directory: dirA }, latest.ctx.session ? { session: latest.ctx.session } : undefined)
+  const explicit = await surface.resolveToolContext({ sessionID: "ses-a3-explicit", directory: dirA }, latest.ctx.session ? anchorOf(latest.ctx) : undefined)
   assert.equal(explicit.context.worktree, dirA)
   assert.equal(explicit.defaultDirectory, null)
 
@@ -163,13 +168,13 @@ test("A5: single-directory initialization — resolution and results as before",
   // fix-ask-door-multi-directory-host: the ask adapter is wired from the
   // interface the REGISTERING initialization hands in — the registered tools
   // do exactly this — never from a module-level one.
-  const r = await surface.resolveToolContext(realCtx(sid), { session: only.ctx.session }, only.ctx.permission.assert)
+  const r = await surface.resolveToolContext(realCtx(sid), anchorOf(only.ctx), only.ctx.permission.assert)
   assert.equal(r.context.worktree, dirA, "the record's directory is the one and only directory")
   assert.equal(r.defaultDirectory, null, "no default was used, nothing is named")
   assert.equal(typeof r.context.ask, "function", "the ask adapter is wired from the interface this initialization handed in")
   // …and from nowhere else: the same resolver given no interface synthesizes
   // no ask (there is no module-level interface left to consult).
-  const bare = await surface.resolveToolContext(realCtx(sid), { session: only.ctx.session })
+  const bare = await surface.resolveToolContext(realCtx(sid), anchorOf(only.ctx))
   assert.equal(bare.context.ask, undefined, "no interface handed in → no ask adapter")
   assert.equal(bare.context.worktree, dirA, "the directory resolution does not depend on it")
   assert.equal(typeof r.context.metadata, "function")
@@ -183,7 +188,7 @@ test("A5: single-directory initialization — resolution and results as before",
   const dirOther = mk("forge-anchor-a5-memory-")
   surface.bindChildToDirectory("ses-a5-memory", dirOther)
   only.state.sessionRecords.set("ses-a5-memory", { location: { directory: dirA } })
-  const mem = await surface.resolveToolContext(realCtx("ses-a5-memory"), { session: only.ctx.session })
+  const mem = await surface.resolveToolContext(realCtx("ses-a5-memory"), anchorOf(only.ctx))
   assert.equal(mem.context.worktree, dirOther)
   assert.equal(mem.defaultDirectory, null)
 })

@@ -36,6 +36,7 @@ import type { ForgeAgentDef, PoolFamilyOrigin, PoolResolution } from "./forge-co
 import { BUILTIN_OVERRIDE_IDS } from "./forge-config.ts"
 import { MUTATING_TOOLS, PRIMARY_ONLY_WORKER_TOOLS, workerPermissionFor, agentDescriptionFor, rolePromptFor, type PoolProvenance } from "./dispatch-tiers.ts"
 import { materializeAgentPrompt } from "./dispatch-prompt.ts"
+import { splitModelVariant, projectVariant, LEGACY_OFFLINE_VARIANTS, type ModelLookup } from "./model-catalog.ts"
 
 // ---------------------------------------------------------------------------
 // NATIVE_TOOL_VOCAB (design D6): the SINGLE constant collecting every host
@@ -68,11 +69,12 @@ export const NATIVE_TOOL_VOCAB = {
   primaryOnly: [...PRIMARY_ONLY_WORKER_TOOLS],
 } as const
 
-// Design D3: recipe depth words that map to model VARIANT values compile
-// into the model string (`provider/model#low`). Everything else in the
-// 7-word dictionary (none/minimal/xhigh/max) keeps riding the per-spawn
-// chat.params injection with its existing disclosure.
-export const VARIANT_DEPTH_WORDS: readonly string[] = ["low", "medium", "high"]
+// Design D3 (fix-thought-level-native-variants): the recipe depth words that
+// map to model VARIANT values compile into the model string. The capability
+// gate is the host-observed catalog (projectVariant); this constant remains
+// ONLY as the offline legacy fallback set (D3) and for the deprecated
+// isVariantDepthWord compat shim in model-catalog.ts.
+export const VARIANT_DEPTH_WORDS: readonly string[] = LEGACY_OFFLINE_VARIANTS
 
 // Injectable fs surface (tests drive the exact code the plugin runs).
 export type RosterFsDeps = {
@@ -100,16 +102,103 @@ function sameProjection(existing: string, expected: string): boolean {
   return existing.replace(/\r\n/g, "\n") === expected.replace(/\r\n/g, "\n")
 }
 
-// Model string for one definition: `provider/model[#variant]` for pinned
-// workers whose depth word maps to a variant; plain `provider/model` for
-// pinned workers on non-variant words; undefined for Auto workers (no
-// model key — host inheritance).
-export function modelStringFor(def: ForgeAgentDef): string | undefined {
-  if (def.model === undefined) return undefined
-  if (def.thoughtLevel !== undefined && VARIANT_DEPTH_WORDS.includes(def.thoughtLevel)) {
-    return `${def.model}#${def.thoughtLevel}`
+// The frontmatter `model:` value of a compiled artifact (JSON-quoted by the
+// compiler; unquoted hand values tolerated for the comparison only).
+function modelLineOf(content: string): string | undefined {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)
+  if (fm === null) return undefined
+  for (const line of fm[1].split(/\r?\n/)) {
+    const m = /^model: (.+)$/.exec(line)
+    if (m !== null) return m[1].trim().replace(/^"(.*)"$/, "$1")
   }
-  return def.model
+  return undefined
+}
+
+// D3 (review round 2): the ONLY tolerated offline divergence is the model
+// line's variant spelling — an artifact compiled ONLINE carries the
+// catalog's exact casing (e.g. "#Low"), while an offline recompile yields
+// the legacy lowercase form ("#low") or bare. The host variant match is
+// CASE-SENSITIVE (v2.4.2 withVariant), so rewriting "Low"→"low" against a
+// catalog whose variant is "Low" would BREAK model resolution, not fix it.
+// Instead of exempting the artifact wholesale (which would skip the
+// prompt/permission byte checks for this AND every later agent in the
+// family), the ARTIFACT's model value is substituted into the expected
+// content and the COMPLETE bytes are compared afterwards. Returns the
+// substituted content, or null when the artifact variant does not
+// case-fold to the recipe word or the expected compile's variant — a real
+// drift (high vs xhigh, or a changed prompt) compares as-is and refuses.
+function offlineModelLineSwap(existing: string, expected: string, thoughtLevel: string | undefined): string | null {
+  const existModel = modelLineOf(existing)
+  const expectModel = modelLineOf(expected)
+  if (existModel === undefined || expectModel === undefined || existModel === expectModel) return null
+  const { base: existBase, embeddedVariant } = splitModelVariant(existModel)
+  const { base: expectBase, embeddedVariant: expectVariant } = splitModelVariant(expectModel)
+  if (existBase !== expectBase || embeddedVariant === undefined) return null
+  const folded = embeddedVariant.toLowerCase()
+  const wordOk = thoughtLevel !== undefined && folded === thoughtLevel.trim().toLowerCase()
+  const variantOk = expectVariant !== undefined && folded === expectVariant.toLowerCase()
+  if (!wordOk && !variantOk) return null
+  const quoted = `model: ${JSON.stringify(existModel)}`
+  let replaced = false
+  const lines = expected.split("\n").map((line) => {
+    if (!replaced && line.startsWith("model: ")) {
+      replaced = true
+      return quoted
+    }
+    return line
+  })
+  return replaced ? lines.join("\n") : null
+}
+
+// `provider/model` (the identity key for the catalog lookup). Mirrors
+// parseIdentity's contract without importing the models-dev slice.
+function splitIdentity(base: string): { providerID: string; modelID: string } | null {
+  const slash = base.indexOf("/")
+  if (slash <= 0 || slash === base.length - 1) return null
+  return { providerID: base.slice(0, slash), modelID: base.slice(slash + 1) }
+}
+
+// Model string for one definition (D1/D3/D4): the pinned depth word projects
+// `#variant` from the host-observed catalog ONLY (exact variant id casing;
+// unsupported words compile bare with a disclosure; "none"/"max" are never
+// downgraded or aliased). Without a lookup (offline / catalog-unavailable)
+// the legacy low/medium/high words keep their pre-change compile behavior;
+// every other word compiles bare and discloses (D3). An embedded
+// `model#a` suffix is always stripped (D4 — `model#a#b` can never occur);
+// when a depth word is pinned alongside an embedded suffix the depth word
+// stays authoritative and the suffix is disclosed as ignored.
+// Findings (bounded disclosures) ride the caller-supplied sink.
+export function modelStringFor(def: ForgeAgentDef, opts?: { modelLookup?: ModelLookup; findings?: string[] }): string | undefined {
+  if (def.model === undefined) return undefined
+  const { base, embeddedVariant } = splitModelVariant(def.model)
+  if (def.thoughtLevel === undefined) {
+    // No pinned depth word: the entry's own explicit suffix (if any) is the
+    // user's pin — preserved verbatim (host validates it).
+    return def.model
+  }
+  const word = def.thoughtLevel.trim().toLowerCase()
+  const identity = splitIdentity(base)
+  const projection = identity ? projectVariant(opts?.modelLookup?.(identity.providerID, identity.modelID), word) : ({ kind: "catalog-unavailable", reason: `identity "${base}" is not a provider/model pair` } as const)
+  if (projection.kind === "observed") {
+    if (embeddedVariant !== undefined && embeddedVariant.toLowerCase() !== projection.variant.toLowerCase() && opts?.findings) {
+      opts.findings.push(`[forge:compile] ${base}: recipe pins thoughtLevel "${word}" and an embedded model suffix "#${embeddedVariant}" — the depth word is authoritative; projecting the observed variant "${projection.variant}" and ignoring the suffix (D4).`)
+    }
+    return `${base}#${projection.variant}`
+  }
+  if (projection.kind === "unsupported") {
+    if (opts?.findings) opts.findings.push(`[forge:compile] ${base}: depth "${word}" is not host-observed — compiling bare ${base} (no fabricated "#${word}"; ${projection.reason}). The depth word still rides per-spawn chat.params injection.${embeddedVariant !== undefined ? ` The embedded suffix "#${embeddedVariant}" is ignored (D4).` : ""}`)
+    return base
+  }
+  // catalog-unavailable (D3): legacy words keep compiling for offline
+  // compatibility; every other word stays bare + one bounded disclosure.
+  if (LEGACY_OFFLINE_VARIANTS.includes(word)) {
+    if (embeddedVariant !== undefined && embeddedVariant.toLowerCase() !== word && opts?.findings) {
+      opts.findings.push(`[forge:compile] ${base}: recipe pins thoughtLevel "${word}" and an embedded model suffix "#${embeddedVariant}" — the depth word is authoritative; compiling "${base}#${word}" and ignoring the suffix (D4).`)
+    }
+    return `${base}#${word}`
+  }
+  if (opts?.findings) opts.findings.push(`[forge:compile] ${base}: catalog unavailable — depth "${word}" compiles bare ${base} (offline legacy set is ${LEGACY_OFFLINE_VARIANTS.join("/")}; no unverified "#${word}" is fabricated). ${projection.reason}${embeddedVariant !== undefined ? ` The embedded suffix "#${embeddedVariant}" is ignored (D4).` : ""}`)
+  return base
 }
 
 // Independent legacy builtin override face: preserve its bytes and ordering.
@@ -152,15 +241,20 @@ function frontmatterFor(input: { description: string; model?: string; tools?: Re
 }
 
 // Compile ONE materialized pool agent into its file name + full content.
+// `modelLookup`/`findings` thread the read-only catalog snapshot and the
+// bounded compile disclosures (fix-thought-level-native-variants D2 — zero
+// new IO here; the server callers inject the snapshot they already hold).
 export function compileRosterEntry(input: {
   matId: string
   def: ForgeAgentDef
   provenance: PoolProvenance
   shared?: string
+  modelLookup?: ModelLookup
+  findings?: string[]
 }): { fileName: string; content: string } {
   const shape: AgentShapeOrWrite = input.def.shape === "readonly" ? "readonly" : "write"
   const description = agentDescriptionFor(input.matId, input.def, input.provenance)
-  const model = modelStringFor(input.def)
+  const model = modelStringFor(input.def, { modelLookup: input.modelLookup, findings: input.findings })
   const permissions = toolsFaceFor(shape, input.def.permission)
   const recipeFile = "global" in input.provenance ? "the global fallback layer" : input.provenance.file
   const body = materializeAgentPrompt({
@@ -197,13 +291,13 @@ const OVERRIDE_DEFAULT_PROMPTS: Record<string, string> = {
   explore: "You are the user-overridden built-in Explore subagent. Search and read the codebase for the dispatched question; report a compact brief with file:line evidence.",
 }
 
-export function compileOverrideEntry(input: { id: string; def: ForgeAgentDef; recipeFile: string }): { fileName: string; content: string } | null {
+export function compileOverrideEntry(input: { id: string; def: ForgeAgentDef; recipeFile: string; modelLookup?: ModelLookup; findings?: string[] }): { fileName: string; content: string } | null {
   // Case-lock: the exact builtin lowercase id only — a capitalized id
   // never compiles (never emitted, by construction).
   if (!(BUILTIN_OVERRIDE_IDS as readonly string[]).includes(input.id)) return null
   const shape: AgentShapeOrWrite = input.def.shape === "readonly" ? "readonly" : "write"
   const description = `Built-in ${input.id} override — pinned by the global forge.json "override" node (${input.def.model !== undefined ? "pinned model" : "Auto worker"}).`
-  const model = modelStringFor(input.def)
+  const model = modelStringFor(input.def, { modelLookup: input.modelLookup, findings: input.findings })
   const tools = overrideToolsFaceFor(shape)
   const body = input.def.prompt !== undefined && input.def.prompt.trim().length > 0 ? input.def.prompt : OVERRIDE_DEFAULT_PROMPTS[input.id]
   return {
@@ -271,19 +365,29 @@ export type SyncPlan = FamilySyncPlan | OverrideSyncPlan
 
 // Plan the override sync from a resolution's `overrides` map. Pure: no fs.
 // Returns null when the recipe activates no override entry (zero emission).
-export function planOverrideSync(overrides: Record<string, ForgeAgentDef>, opts: { dir: string; recipeFile: string }): OverrideSyncPlan | null {
+export function planOverrideSync(overrides: Record<string, ForgeAgentDef>, opts: { dir: string; recipeFile: string; modelLookup?: ModelLookup; findings?: string[] }): OverrideSyncPlan | null {
   const files: OverrideSyncPlan["files"] = []
   for (const id of BUILTIN_OVERRIDE_IDS) {
     const def = overrides[id]
     if (def === undefined) continue
-    const compiled = compileOverrideEntry({ id, def, recipeFile: opts.recipeFile })
+    const compiled = compileOverrideEntry({ id, def, recipeFile: opts.recipeFile, modelLookup: opts.modelLookup, findings: opts.findings })
     if (compiled !== null) files.push(compiled)
   }
   return files.length > 0 ? { kind: "override", dir: opts.dir, files } : null
 }
 
 // Inspect only the two independently owned builtin destinations. No writes.
-export function overrideSyncFindings(plan: OverrideSyncPlan, deps: RosterFsDeps): string[] {
+// `thoughtLevelOf`/`expectedOfflineOf` (review round 3, P1-6) give override
+// artifacts the SAME model-line swap treatment as pool rosters: an offline
+// (or identity-missing) recompile must not flag an online-compiled catalog
+// casing stale — the artifact's model value is substituted into the expected
+// content and the COMPLETE bytes are compared, so prompt drift still refuses.
+export function overrideSyncFindings(
+  plan: OverrideSyncPlan,
+  deps: RosterFsDeps,
+  thoughtLevelOf?: (id: string) => string | undefined,
+  expectedOfflineOf?: (id: string) => boolean,
+): string[] {
   const findings: string[] = []
   for (const id of BUILTIN_OVERRIDE_IDS) {
     const name = `${id}.md`
@@ -297,8 +401,15 @@ export function overrideSyncFindings(plan: OverrideSyncPlan, deps: RosterFsDeps)
       const existing = deps.readFile!(dest)
       if (!existing.includes(GENERATED_MARKER)) {
         if (expected) findings.push(`override collision: hand-written file ${dest}`)
-      } else if (!expected || existing !== expected.content) {
+      } else if (!expected) {
         findings.push(`stale generated override: ${dest}`)
+      } else {
+        let comparable = expected.content
+        if (existing !== comparable && expectedOfflineOf?.(id)) {
+          const swapped = offlineModelLineSwap(existing, comparable, thoughtLevelOf?.(id))
+          if (swapped !== null) comparable = swapped
+        }
+        if (existing !== comparable) findings.push(`stale generated override: ${dest}`)
       }
     } catch {
       findings.push(`unreadable override artifact: ${dest}`)
@@ -323,21 +434,87 @@ export function rosterAgentDirFor(poolFile: string, opts: { globalPoolFile: stri
 }
 
 // Share the exact compiler input between sync and the staleness oracle.
-export function compileResolvedRosterEntry(resolution: PoolResolution, matId: string, opts: { globalPoolFile: string; platform?: string }) {
+export function compileResolvedRosterEntry(resolution: PoolResolution, matId: string, opts: { globalPoolFile: string; platform?: string; modelLookup?: ModelLookup; findings?: string[] }) {
   const agent = resolution.agents[matId]
   const provenance = provenanceFor(agent, opts.globalPoolFile, opts.platform ?? process.platform)
-  return compileRosterEntry({ matId, def: agent.def, provenance, shared: agent.shared ?? undefined })
+  return compileRosterEntry({ matId, def: agent.def, provenance, shared: agent.shared ?? undefined, modelLookup: opts.modelLookup, findings: opts.findings })
 }
 
 // Plan the WHOLE sync (all families of a resolution). Pure: no fs. The
 // executor (below) writes the plan.
-export function planRosterSync(resolution: PoolResolution, opts: { globalPoolFile: string; globalAgentDir?: string; platform?: string }): FamilySyncPlan[] {
+export function planRosterSync(
+  resolution: PoolResolution,
+  opts: {
+    globalPoolFile: string
+    globalAgentDir?: string
+    platform?: string
+    modelLookup?: ModelLookup
+    // Per-family catalog lookup (review round 4, item 2): families live in
+    // DIFFERENT locations, and a caller's snapshot must never compile
+    // another location's family. When this resolver EXISTS, its `undefined`
+    // is an EXPLICIT verdict — that family's own location has no catalog
+    // (offline/unbound) — and must NEVER fall back to the flat
+    // `modelLookup`: an online caller would blanket every unbound family
+    // with its own casing (review round 4 P1, reverse direction). The flat
+    // lookup applies only when the caller passes NO resolver at all
+    // (single-domain entries: the RPC/TUI sync surface).
+    modelLookupOf?: (family: PoolFamilyOrigin) => ModelLookup | null | undefined
+    findings?: string[]
+  },
+): FamilySyncPlan[] {
   const plans: FamilySyncPlan[] = []
   for (const family of resolution.families) {
-    const files = family.materializedIds.map((matId) => ({ matId, ...compileResolvedRosterEntry(resolution, matId, opts) }))
+    const lookup = opts.modelLookupOf !== undefined ? opts.modelLookupOf(family) ?? undefined : opts.modelLookup
+    const files = family.materializedIds.map((matId) => ({ matId, ...compileResolvedRosterEntry(resolution, matId, { ...opts, modelLookup: lookup }) }))
     plans.push({ kind: "family", family, dir: rosterAgentDirFor(family.file, opts), files })
   }
   return plans
+}
+
+// Review round 4 (item 6): the offline model-line swap was a COMPARISON
+// exception only — the EXECUTED plan still carried the offline compile's
+// bare/lowercase model line, so a sync triggered by a sibling's real drift
+// rewrote an untouched artifact and STRIPPED its online-cased `#variant`.
+// Before executing, an OFFLINE plan re-adopts each target artifact's own
+// model value when it case-folds to the recipe word or the expected
+// variant (the same swap guard as the staleness compare) — prompt and
+// permission bytes still flow from the fresh compile, so real drift in
+// THIS or any sibling still lands.
+export function preserveOfflineVariantInPlan(
+  plan: SyncPlan,
+  deps: RosterFsDeps,
+  thoughtLevelOf: (id: string) => string | undefined,
+  offlineOf: (id: string) => boolean,
+): SyncPlan {
+  const readFile = deps.readFile
+  if (typeof readFile !== "function") return plan
+  let changed = false
+  const preserve = (dest: string, id: string, content: string): string => {
+    if (!offlineOf(id)) return content
+    let existing: string
+    try {
+      existing = readFile(dest)
+    } catch {
+      return content // new file — nothing to preserve
+    }
+    if (!existing.includes(GENERATED_MARKER)) return content
+    const swapped = offlineModelLineSwap(existing, content, thoughtLevelOf(id))
+    if (swapped === null) return content
+    changed = true
+    return swapped
+  }
+  if (plan.kind === "family") {
+    const files = plan.files.map((file) => ({
+      ...file,
+      content: preserve(joinPath(plan.dir, `forge-${file.matId}.md`), file.matId, file.content),
+    }))
+    return changed ? { ...plan, files } : plan
+  }
+  const files = plan.files.map((file) => ({
+    ...file,
+    content: preserve(joinPath(plan.dir, file.fileName), file.fileName.replace(/\.md$/, ""), file.content),
+  }))
+  return changed ? { ...plan, files } : plan
 }
 
 export type SyncOutcome = {
@@ -476,6 +653,15 @@ export function staleCheckForPool(
   deps: RosterFsDeps = {},
   expectedContentOf?: (matId: string) => string,
   artifactDir?: string,
+  thoughtLevelOf?: (matId: string) => string | undefined,
+  // True when the caller's content oracle recompiled OFFLINE (null
+  // catalog snapshot) — only then is the model-line swap comparison
+  // permitted (review round 2: never for online recompiles, which project
+  // the exact catalog casing themselves). Review round 3 (P1-6): also
+  // callable PER IDENTITY — a NON-null lookup that simply does not know
+  // this model is the same offline class for THAT entry, and the boolean
+  // form must not clear its compiled `#variant`.
+  expectedCompiledOffline?: boolean | ((matId: string) => boolean),
 ): StaleVerdict {
   if (poolFile === null) return { stale: false, reason: "no workspace pool — global-fallback roster, no per-workspace artifacts gate" }
   const stat = deps.stat ?? (() => null)
@@ -517,7 +703,22 @@ export function staleCheckForPool(
         if (!existing.includes(GENERATED_MARKER)) {
           return { stale: true, reason: `hand-written collision: ${joinPath(dir, `forge-${matId}.md`)} differs from what it compiles to` }
         }
-        if (!sameProjection(existing, expectedContentOf(matId))) {
+        const expected = expectedContentOf(matId)
+        // D3 offline staleness safety (review round 2): when this gate runs
+        // OFFLINE, the artifact's catalog-cased `#variant` (compiled online)
+        // differs from the offline recompile's lowercase/bare model line —
+        // substitute the artifact's model value and compare the COMPLETE
+        // bytes, so prompt/permission drift in THIS or any LATER agent still
+        // refuses (the old early-return skipped the whole family's
+        // remaining checks).
+        let comparable = expected
+        const offlineFor =
+          typeof expectedCompiledOffline === "function" ? expectedCompiledOffline(matId) : expectedCompiledOffline === true
+        if (!sameProjection(existing, comparable) && offlineFor) {
+          const swapped = offlineModelLineSwap(existing, comparable, thoughtLevelOf?.(matId))
+          if (swapped !== null) comparable = swapped
+        }
+        if (!sameProjection(existing, comparable)) {
           return { stale: true, reason: `recipe ${poolFile} — the compiled forge-${matId}.md differs from what it compiles to` }
         }
       } catch {

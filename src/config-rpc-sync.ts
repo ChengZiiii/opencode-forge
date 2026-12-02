@@ -69,8 +69,10 @@
 // sync protocol's own bounded, in-memory, same-epoch state.
 
 import { createHash, randomUUID } from "node:crypto"
+import { performance } from "node:perf_hooks"
 import { normalize, resolve as resolvePath } from "node:path"
-import { planOverrideSync, planRosterSync, executeRosterSync, type RosterFsDeps, type SyncPlan } from "./roster-compile.ts"
+import { planOverrideSync, planRosterSync, executeRosterSync, preserveOfflineVariantInPlan, type RosterFsDeps, type SyncPlan } from "./roster-compile.ts"
+import { splitModelVariant, type ModelLookup } from "./model-catalog.ts"
 import { selectFamilyPlans, findFamily, crossFamilyWinnerConflictsFromBaseline, baselineSnapshotOf, type FamilyBaselineSnapshot } from "./family-sync.ts"
 import type { PoolResolution } from "./forge-config.ts"
 import { withCommitLock } from "./forge-config-edit.ts"
@@ -198,9 +200,40 @@ export type ConfigRpcSyncDeps = {
   // 64 — implementation parameters, not contract values; no auto-renewal.
   ttlMs?: number
   maxTokens?: number
+  // Live-host convergence (probe archive/2026-12-02-joint-fix-e2e
+  // search-apply-confirm-race-probe-applyprobe-*.json, reviewer-confirmed):
+  // after ONE apply on a live host (same PID) the agent row surface
+  // converged LATE — apply+1258ms unconfirmed (0 write errors), +1274ms the
+  // first external list still missed all targets, +1541ms the next list
+  // carried every target with all three faces true in ONE snapshot. The
+  // apply confirmation therefore re-observes BOUNDED after the write lock
+  // releases: deadline default 3s, poll default 100ms — implementation
+  // parameters, not contract values. A hanging host read is raced against
+  // the REMAINING deadline (it can never hold the verdict open past the
+  // bound, and no second read starts while one is in flight).
+  reconfirmDeadlineMs?: number
+  reconfirmPollMs?: number
+  // R2-v3: the STABLE physical host observation domain injected by the
+  // plugin wiring — the in-flight read admission keys on it (+ the
+  // canonical family) so sibling registrations sharing one physical host
+  // surface share ONE read. When absent, the observer function identity is
+  // the fallback key (test seams).
+  observationDomain?: string
   // Independent host registry observation. Absent → unconfirmed (the honest
   // default until a proven server-side seam exists).
   listNativeAgents?: () => Promise<NativeAgentRow[] | null>
+  // fix-thought-level-native-variants D2: the server's observed catalog
+  // snapshot lookup, injected into sync compilation + confirmation so the
+  // RPC compile path projects `#variant` identically to forge_sync. Null
+  // (or absent) = catalog unavailable → the compiler's offline degradation
+  // applies. Zero IO here — the plugin owns snapshot refresh.
+  modelLookup?: () => ModelLookup | null
+  // fix-thought-level-native-variants (review round 2): async refresh of the
+  // catalog snapshot, awaited by prepare and by the apply-side re-plan so
+  // explicit syncs NEVER compile from a stale snapshot (the cache can only
+  // be as old as the last refresh). The plugin owns IO; a rejected/absent
+  // hook degrades to the synchronous `modelLookup` getter.
+  refreshModelLookup?: () => Promise<ModelLookup | null>
   // Same-epoch receipt annotation (the store instance lives in the plugin
   // wiring; the handler carries no store reference). Absent/unknown id →
   // disclosed as unattached, never fatal.
@@ -213,8 +246,107 @@ export type ConfigRpcSyncDeps = {
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000
 const DEFAULT_MAX_TOKENS = 64
+// Bounded read-only reconfirm (live-host convergence — see ConfigRpcSyncDeps
+// reconfirmDeadlineMs). Implementation parameters, not contract values.
+const DEFAULT_RECONFIRM_DEADLINE_MS = 3000
+const DEFAULT_RECONFIRM_POLL_MS = 100
+
+// The observation CONTRACT frozen inside the write lock: the exact expected
+// faces per changed id, the removed ids, the epoch/generation, the scope
+// binding and this operation's family revision. Confirmation happens AFTER
+// the lock releases, read-only, against THIS contract — never a write
+// replay, never evidence stitched across rounds.
+type PendingApplyConfirm = {
+  base: Omit<SyncApplyOk, "outcome" | "applied" | "appliedStatus">
+  observer: () => Promise<NativeAgentRow[] | null>
+  epoch: ConfigRpcEpoch
+  scope: Scope
+  sessionID: string | null
+  familyFile: string
+  observedLocation: string | null
+  anchor: string | null
+  opRevision: number
+  changed: Array<{ nativeId: string; model: string | undefined; system: string | null; permissions: Record<string, string> | null }>
+  removedIds: string[]
+  changedIds: string[]
+  erroredIds: string[]
+}
 
 const foldPathOf = (p: string): string => (process.platform === "win32" ? p.replace(/\//g, "\\").toLowerCase() : p)
+
+// PROCESS-SHARED canonical family fence — keyed by the SAME fold(familyFile)
+// identity withCommitLock uses (forge-config-edit foldPath): the plugin
+// builds ONE handler PER REGISTRATION, so an instance-private map could
+// never fence a sibling registration's apply on the same family (review
+// counter-example 3: a second registration's write must supersede a pending
+// confirmation even though the older apply's OWN snapshot later matches).
+const familyOpRevisions = new Map<string, number>()
+
+// Cross-apply in-flight admission for reconfirm reads, keyed by the STABLE
+// PHYSICAL host observation domain (injected by the wiring — the plugin
+// builds a FRESH listNativeAgents closure per registration, so closure
+// identity would let sibling registrations of the SAME physical surface
+// stack one dangling read each, review counter-example 2) + the canonical
+// family identity: a never-settling host read OCCUPIES its slot until it
+// really settles — a consumer-side timeout does NOT free it — so later
+// applies for that domain+family reuse the in-flight read and time out
+// against their own budget instead of stacking another dangling read
+// (at most one outstanding read per domain+family, process-wide).
+const reconfirmObserverIds = new WeakMap<() => Promise<NativeAgentRow[] | null>, number>()
+let reconfirmObserverSeq = 0
+type FamilyReconfirmRead = { promise: Promise<NativeAgentRow[] | null>; revision: number; settled: Promise<void> }
+type FamilyReconfirmAcquisition =
+  | { kind: "read"; promise: Promise<NativeAgentRow[] | null> }
+  // A STALE slot cannot be consumed — the acquisition carries only the
+  // signal that the stale read REALLY settled (review P2: the settle must
+  // only WAKE a still-live caller; it must never issue a read itself).
+  | { kind: "stale"; settled: Promise<void> }
+const familyReconfirmReads = new Map<string, FamilyReconfirmRead>()
+const sharedFamilyRead = (
+  familyFile: string,
+  observer: () => Promise<NativeAgentRow[] | null>,
+  observationDomain: string | undefined,
+  revision: number,
+): FamilyReconfirmAcquisition => {
+  let id: string | number | undefined = observationDomain
+  if (id === undefined) {
+    // Fallback key (test seams): the observer FUNCTION identity.
+    let seq = reconfirmObserverIds.get(observer)
+    if (seq === undefined) {
+      seq = ++reconfirmObserverSeq
+      reconfirmObserverIds.set(observer, seq)
+    }
+    id = seq
+  }
+  const key = `${id}\u0000${foldPathOf(familyFile)}`
+  const existing = familyReconfirmReads.get(key)
+  if (existing !== undefined) {
+    if (existing.revision === revision) return { kind: "read", promise: existing.promise }
+    // STALE slot (review counter-example 1): its snapshot was taken BEFORE
+    // this operation's write, so it must NEVER confirm this revision.
+    // Return ONLY the settle signal — the caller's loop re-enters at its
+    // TOP, re-verifies guard + deadline, and acquires its OWN post-write
+    // read through the normal bounded path. An expired race leaves NO
+    // callback behind that could ever issue a read.
+    return { kind: "stale", settled: existing.settled }
+  }
+  const promise = observer().catch(() => null)
+  const slot: FamilyReconfirmRead = { promise, revision, settled: promise.then(() => {}) }
+  familyReconfirmReads.set(key, slot)
+  void promise.then(() => {
+    if (familyReconfirmReads.get(key) === slot) familyReconfirmReads.delete(key)
+  })
+  return { kind: "read", promise }
+}
+
+// Test-only (never a production path): clears the shared fence and the
+// in-flight read admission so reconfirm regression legs start isolated.
+export const __syncReconfirmTestSurface = {
+  resetFamilyFence: (): void => {
+    familyOpRevisions.clear()
+    familyReconfirmReads.clear()
+  },
+}
 
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex")
 
@@ -333,11 +465,35 @@ function recipeUsableFor(resolution: PoolResolution, file: string, stat: RosterF
 // whole-host plan, plus — GLOBAL SCOPE ONLY — the override plan with the
 // same always-ride deactivation semantics as runRosterSync (an empty plan is
 // still the GC pass; hand-written files are never touched by either).
-function planFamilySync(resolution: PoolResolution, familyFile: string, dirs: { globalPoolFile: string; globalAgentDir: string }, opts?: { platform?: string }): SyncPlan[] {
-  const plans: SyncPlan[] = selectFamilyPlans(planRosterSync(resolution, { globalPoolFile: dirs.globalPoolFile, globalAgentDir: dirs.globalAgentDir, platform: opts?.platform }), familyFile).plans
+function planFamilySync(resolution: PoolResolution, familyFile: string, dirs: { globalPoolFile: string; globalAgentDir: string }, opts?: { platform?: string; modelLookup?: ModelLookup | null; findings?: string[]; fs?: RosterFsDeps }): SyncPlan[] {
+  const plans: SyncPlan[] = selectFamilyPlans(planRosterSync(resolution, { globalPoolFile: dirs.globalPoolFile, globalAgentDir: dirs.globalAgentDir, platform: opts?.platform, modelLookup: opts?.modelLookup ?? undefined, findings: opts?.findings }), familyFile).plans
   if (foldPathOf(familyFile) === foldPathOf(dirs.globalPoolFile)) {
-    const overridePlan = planOverrideSync(resolution.overrides ?? {}, { dir: dirs.globalAgentDir, recipeFile: dirs.globalPoolFile })
+    const overridePlan = planOverrideSync(resolution.overrides ?? {}, { dir: dirs.globalAgentDir, recipeFile: dirs.globalPoolFile, modelLookup: opts?.modelLookup ?? undefined, findings: opts?.findings })
     plans.push(overridePlan ?? { kind: "override", dir: dirs.globalAgentDir, files: [] })
+  }
+  // Review round 4 P1 (item 6 on the RPC/TUI entry): the offline casing
+  // preserve rides the ACTUAL plans of BOTH ends — prepare's fingerprint
+  // AND apply's in-lock re-verification compile through here, so the
+  // executed write never strips an untouched artifact's online `#variant`
+  // casing, and the two ends still agree on the same preserved bytes.
+  // The offline judgment is PER DEF IDENTITY (final P1): a snapshot that
+  // carries other identities but not THIS def's `provider/model` makes it
+  // catalog-unavailable — the same offline class, its casing is preserved.
+  // An identity the snapshot DOES carry whose variants do not support the
+  // word is explicit negative evidence — NEVER preserved.
+  const fs = opts?.fs
+  if (fs !== undefined) {
+    const lookup = opts?.modelLookup ?? null
+    const offlineOf = (modelOf: (id: string) => unknown) => (id: string): boolean => {
+      const base = typeof modelOf(id) === "string" ? splitModelVariant(modelOf(id) as string).base : ""
+      const slash = base.indexOf("/")
+      if (slash <= 0 || slash === base.length - 1) return true // unparsable identity = unverifiable = offline class
+      return lookup === null || lookup(base.slice(0, slash), base.slice(slash + 1)) === undefined
+    }
+    const preserved = plans.map((p) => p.kind === "family"
+      ? preserveOfflineVariantInPlan(p, fs, (id) => resolution.agents[id]?.def.thoughtLevel, offlineOf((id) => resolution.agents[id]?.def.model))
+      : preserveOfflineVariantInPlan(p, fs, (id) => resolution.overrides?.[id]?.thoughtLevel, offlineOf((id) => resolution.overrides?.[id]?.model)))
+    return preserved
   }
   return plans
 }
@@ -424,10 +580,10 @@ function canonicalPathOf(p: string): string {
   return foldPathOf(normalize(resolvePath(p)))
 }
 
-function directoryOverlapConflicts(resolution: PoolResolution, selectedPlans: SyncPlan[], familyFile: string, dirs: { globalPoolFile: string; globalAgentDir: string }): string[] {
+function directoryOverlapConflicts(resolution: PoolResolution, selectedPlans: SyncPlan[], familyFile: string, dirs: { globalPoolFile: string; globalAgentDir: string }, modelLookup?: ModelLookup | null): string[] {
   const selectedDirs = new Set(selectedPlans.map((p) => canonicalPathOf(p.dir)))
   const conflicts: string[] = []
-  for (const p of planRosterSync(resolution, { globalPoolFile: dirs.globalPoolFile, globalAgentDir: dirs.globalAgentDir })) {
+  for (const p of planRosterSync(resolution, { globalPoolFile: dirs.globalPoolFile, globalAgentDir: dirs.globalAgentDir, modelLookup: modelLookup ?? undefined })) {
     if (p.kind !== "family") continue
     if (canonicalPathOf(p.family.file) === canonicalPathOf(familyFile)) continue
     if (selectedDirs.has(canonicalPathOf(p.dir))) {
@@ -448,10 +604,18 @@ function directoryOverlapConflicts(resolution: PoolResolution, selectedPlans: Sy
 // `system`. CRLF-normalized; the seam wrapper must return rows under the
 // same normalization, otherwise the comparison stays unconfirmed
 // (fail-soft, never wrongly applied).
+// Real-E2E defect (reviewer f43e, official 2.4.2 fact): the host stores
+// `system = markdown.content.trim()` (packages/core/src/config/plugin/agent.ts
+// :151-173 — trim at :161, system at :170/173), while generated Forge
+// artifacts carry a trailing LF. The EXPECTED side applies the SAME host
+// projection — on the strict === every non-empty artifact otherwise stays
+// unconfirmed forever. The ACTUAL (row.system) stays RAW: extra leading/
+// trailing whitespace or any internal byte difference on the host side
+// still fails (trim touches only the ends — internal bytes stay strict).
 function compiledBodyOf(content: string): string | null {
   const m = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(content)
   if (m === null) return null
-  return content.slice(m[0].length).replace(/^\r?\n/, "").replace(/\r\n/g, "\n")
+  return content.slice(m[0].length).replace(/^\r?\n/, "").replace(/\r\n/g, "\n").trim()
 }
 
 // The compiled model string a plan file carries (frontmatter `model:`) —
@@ -512,6 +676,19 @@ function compiledPermissionFaceOf(content: string): Record<string, string> | nul
   return null
 }
 
+// fix-thought-level-native-variants D7 (G2-locked sentinels): the host's
+// UNSET representation is the ABSENT `variant` key / `""` — and the host
+// itself normalizes a literal `"default"` to unset (model-resolver
+// withVariant). Explicit `"none"` is a REAL variant value (G2: `#none`
+// projects to `variant:"none"` verbatim) and NEVER aliases unset; bare
+// `provider/model` fails confirmation when the row still holds `"none"` or
+// any other explicit variant. Comparison is case-sensitive: the compiled
+// casing is the catalog's exact wire casing.
+const UNSET_ROW_VARIANTS = new Set(["", "default"])
+function rowVariantOf(v: unknown): string | undefined {
+  return typeof v === "string" && !UNSET_ROW_VARIANTS.has(v) ? v : undefined
+}
+
 // Model observation: the compiled string is `provider/model` or
 // `provider/model#variant`. A host row carrying the plain string compares
 // base AND variant; an object row ({providerID, modelID, variant?}) compares
@@ -526,7 +703,8 @@ function modelObserved(expected: string | undefined, rowModel: unknown): boolean
     const at = rowModel.indexOf("#")
     const rowBase = at < 0 ? rowModel : rowModel.slice(0, at)
     const rowVariant = at < 0 ? undefined : rowModel.slice(at + 1)
-    return rowBase === base && (variant === undefined ? rowVariant === undefined || rowVariant === "" : rowVariant === variant)
+    const normalizedRowVariant = rowVariant !== undefined ? rowVariantOf(rowVariant) : undefined
+    return rowBase === base && (variant === undefined ? normalizedRowVariant === undefined : normalizedRowVariant === variant)
   }
   if (rowModel !== null && typeof rowModel === "object") {
     const rec = rowModel as { providerID?: unknown; id?: unknown; modelID?: unknown; variant?: unknown }
@@ -536,8 +714,7 @@ function modelObserved(expected: string | undefined, rowModel: unknown): boolean
     const modelId = typeof rec.id === "string" ? rec.id : typeof rec.modelID === "string" ? rec.modelID : undefined
     if (typeof rec.providerID === "string" && typeof modelId === "string") {
       if (`${rec.providerID}/${modelId}` !== base) return false
-      const rowVariant = typeof rec.variant === "string" && rec.variant !== "" ? rec.variant : undefined
-      return variant === rowVariant
+      return variant === rowVariantOf(rec.variant)
     }
   }
   return false
@@ -633,6 +810,147 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
   const ttlMs = deps.ttlMs ?? DEFAULT_TTL_MS
   const maxTokens = deps.maxTokens ?? DEFAULT_MAX_TOKENS
   const tokens = new Map<string, SyncTokenEntry>()
+  // Per-family operation revision (fold(familyFile) → monotonic counter),
+  // bumped by EVERY consuming apply write. A pending confirmation whose
+  // family revision has moved past its frozen value was superseded by a
+  // later operation on the same family → unconfirmed (never confirmed from
+  // stale evidence).
+
+  const delay = (ms: number): Promise<null> => new Promise((resolve) => setTimeout(() => resolve(null), ms))
+
+  // Bounded READ-ONLY confirmation after the write lock has released. Every
+  // round takes ONE complete host snapshot: confirmation requires ALL
+  // changed ids' three faces AND every removed id's absence in that SAME
+  // snapshot — evidence is never stitched across rounds. Supersession (a
+  // later same-family operation, an epoch/generation change, or a binding
+  // change) and deadline exhaustion are unconfirmed. The host read is raced
+  // against the REMAINING deadline: a hanging call can delay the verdict no
+  // further than the bound, and no second read starts while one is in
+  // flight. Writes are NEVER replayed and the lock is never held here.
+  const boundedReconfirm = async (pending: PendingApplyConfirm): Promise<SyncOutput> => {
+    const deadlineMs = deps.reconfirmDeadlineMs ?? DEFAULT_RECONFIRM_DEADLINE_MS
+    const pollMs = deps.reconfirmPollMs ?? DEFAULT_RECONFIRM_POLL_MS
+    // performance.now — MONOTONIC, deliberately NOT the injected business
+    // clock (deps.clock may be frozen/virtual: a deadline measured on it
+    // never expires) and NOT Date.now (a system clock rollback would extend
+    // the budget). remaining <= 0 reads NOTHING: a hanging host read is
+    // raced against the remaining budget and when the budget is spent the
+    // verdict returns WITHOUT starting any further read.
+    const deadline = performance.now() + deadlineMs
+    // Honest observation attribution: "host-agent-list" only when at least
+    // ONE usable snapshot was actually read — a seam that never produced a
+    // usable list observed NOTHING (observedBy null, never self-certified).
+    let usableSeen = false
+    const unconfirmed = (reason: string): SyncOutput => ({
+      ...pending.base,
+      outcome: "unconfirmed",
+      applied: false,
+      summary: [...pending.base.summary, `unconfirmed: ${reason}`],
+      appliedStatus: { status: "unconfirmed", observedBy: usableSeen ? "host-agent-list" : null, confirmedIds: [], removedConfirmedIds: [], unconfirmedIds: [...pending.changedIds, ...pending.erroredIds, ...pending.removedIds] },
+    })
+    // The COMPLETE guard: epoch/generation, the scope binding, and the
+    // family revision. It runs at every round start AND after every awaited
+    // read — a snapshot that arrives after the world moved must never
+    // confirm (review counter-examples 1/2: binding moved mid-read, a
+    // blocking read overrunning the budget).
+    const guardViolation = (): string | null => {
+      const cur = deps.epoch()
+      if (cur.epoch !== pending.epoch.epoch || cur.generation !== pending.epoch.generation) {
+        return "the epoch or registration generation changed while confirmation was pending"
+      }
+      const scopeNow = deps.resolveScope({ scope: pending.scope, sessionID: pending.sessionID })
+      if (!scopeNow.ok || foldPathOf(scopeNow.target.path) !== foldPathOf(pending.familyFile) || !sameBinding(scopeNow.target.observedLocation, pending.observedLocation) || !sameBinding(scopeNow.target.anchor, pending.anchor)) {
+        return "the sync binding (owner, path, session location or anchor) changed while confirmation was pending"
+      }
+      if ((familyOpRevisions.get(foldPathOf(pending.familyFile)) ?? 0) !== pending.opRevision) {
+        return "a later operation on the same family superseded this apply while confirmation was pending"
+      }
+      return null
+    }
+    const timeoutUnconfirmed = (): SyncOutput => unconfirmed(`the host's agent surface did not converge within ${deadlineMs}ms of the write`)
+    for (;;) {
+      const pre = guardViolation()
+      if (pre !== null) return unconfirmed(pre)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) return timeoutUnconfirmed()
+      let rows: NativeAgentRow[] | null = null
+      try {
+        const acquired = sharedFamilyRead(pending.familyFile, pending.observer, deps.observationDomain, pending.opRevision)
+        if (acquired.kind === "read") {
+          rows = await Promise.race([acquired.promise, delay(remaining)])
+        } else {
+          // The stale slot's settle WAKES this loop ONLY (review P2): the
+          // wake carries NO read — the loop re-enters at its TOP, where
+          // guard + performance deadline + remaining are re-verified before
+          // ANY read is acquired. An expired race leaves no callback behind
+          // that could ever issue a read.
+          await Promise.race([acquired.settled, delay(remaining)])
+          continue
+        }
+      } catch {
+        rows = null
+      }
+      // POST-AWAIT re-verification BEFORE any verdict: the world may have
+      // moved while the read was in flight, and a synchronously BLOCKING
+      // host read can overrun the budget (the delay timer cannot fire while
+      // the loop is blocked) — a snapshot arriving after the deadline or
+      // into a moved world NEVER confirms.
+      const post = guardViolation()
+      if (post !== null) return unconfirmed(post)
+      if (performance.now() >= deadline) return timeoutUnconfirmed()
+      let usable = rows !== null
+      const byId = new Map<string, NativeAgentRow>()
+      if (rows !== null) {
+        for (const row of rows) {
+          // The product formally consumes row.id ONLY (probe discipline): a
+          // row without a non-empty string id makes THIS snapshot unusable —
+          // pending, never a confirmation; the deadline decides.
+          if (row === null || typeof row !== "object" || typeof row.id !== "string" || row.id.trim() === "") {
+            usable = false
+            break
+          }
+          byId.set(row.id, row)
+        }
+      }
+      if (usable) {
+        usableSeen = true
+        const confirmedIds: string[] = []
+        const unconfirmedIds: string[] = []
+        for (const c of pending.changed) {
+          const row = byId.get(c.nativeId)
+          const observed =
+            row !== undefined &&
+            modelObserved(c.model, row.model) &&
+            systemObserved(c.system, row.system) &&
+            permissionsObserved(c.permissions, row.permissions)
+          if (observed) confirmedIds.push(c.nativeId)
+          else unconfirmedIds.push(c.nativeId)
+        }
+        const removedConfirmedIds = pending.removedIds.filter((id) => !byId.has(id))
+        const removedUnconfirmed = pending.removedIds.filter((id) => byId.has(id))
+        if (unconfirmedIds.length === 0 && removedUnconfirmed.length === 0) {
+          // FINAL re-verification IMMEDIATELY before the success verdict
+          // (review counter-example 3): evaluating a huge snapshot spends
+          // REAL time inside this branch (a 190k-row list costs more than
+          // the whole remaining budget), so the world may have moved and
+          // the budget may have expired DURING evaluation — the applied
+          // verdict must come from the world and budget AS OF NOW.
+          const final = guardViolation()
+          if (final !== null) return unconfirmed(final)
+          if (performance.now() >= deadline) return timeoutUnconfirmed()
+          return {
+            ...pending.base,
+            outcome: "applied",
+            applied: true,
+            appliedStatus: { status: "applied", observedBy: "host-agent-list", confirmedIds, removedConfirmedIds, unconfirmedIds: [] },
+          }
+        }
+      }
+      const left = deadline - performance.now()
+      if (left <= 0) return timeoutUnconfirmed()
+      await delay(Math.min(pollMs, left))
+    }
+  }
 
   // Housekeeping ONLY — never runs before an apply's on-touch
   // classification (review S8/S9: an eager sweep would turn a precisely
@@ -684,7 +1002,7 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
 
   // Pure-read preview shared by prepare. Refusals carry the reason the
   // contract names; nothing here writes.
-  const buildPreview = (raw: { scope: Scope; sessionID: string | null; commitId?: string }): { ok: true; preview: SyncPreview; plans: SyncPlan[]; familyFile: string; contentHash: string; fingerprint: string; gcFingerprint: string; gc: SyncPreviewGc[]; snapshot: SyncResolutionSnapshot } | { ok: false; output: Extract<SyncOutput, { ok: false }> } => {
+  const buildPreview = (raw: { scope: Scope; sessionID: string | null; commitId?: string }, modelLookup: ModelLookup | null): { ok: true; preview: SyncPreview; plans: SyncPlan[]; familyFile: string; contentHash: string; fingerprint: string; gcFingerprint: string; gc: SyncPreviewGc[]; snapshot: SyncResolutionSnapshot } | { ok: false; output: Extract<SyncOutput, { ok: false }> } => {
     const fs = deps.rosterFs()
     const snapshot = deps.resolvePools()
     if (snapshot === null) {
@@ -706,14 +1024,21 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
         : `${familyFile} is absent — nothing to project for this scope${resolved.target.creatable ? " (creating it is an edit-path save, not a sync)" : ""}` } }
     }
     const family = findFamily(resolution, familyFile)
-    const plans = planFamilySync(resolution, familyFile, dirs)
-    const overlaps = directoryOverlapConflicts(resolution, plans, familyFile, dirs)
+    const compileFindings: string[] = []
+    const plans = planFamilySync(resolution, familyFile, dirs, { modelLookup, findings: compileFindings, fs })
+    const overlaps = directoryOverlapConflicts(resolution, plans, familyFile, dirs, modelLookup)
     if (overlaps.length > 0) {
       return { ok: false, output: { ok: false, action: "prepare", reason: "directory-conflict", message: overlaps.join("; ") } }
     }
-    const findings: Finding[] = resolution.findings
-      .filter((f) => f.level === "warn" || f.level === "error")
-      .map((f) => ({ level: f.level, code: f.code, message: f.message }))
+    const findings: Finding[] = [
+      ...resolution.findings
+        .filter((f) => f.level === "warn" || f.level === "error")
+        .map((f) => ({ level: f.level, code: f.code, message: f.message })),
+      // fix-thought-level-native-variants: the compiler's bounded catalog
+      // disclosures (unsupported/unavailable depth words) ride the preview —
+      // seen, never swallowed; capped to keep the payload bounded.
+      ...compileFindings.slice(0, 16).map((m) => ({ level: "warn" as const, code: "compile-catalog", message: m })),
+    ]
     const familyBytes = snapshot.readOf(familyFile)
     if (familyBytes === null) {
       return { ok: false, output: { ok: false, action: "prepare", reason: "recipe-unusable", message: `${familyFile} was not part of the authoritative resolution's reads — refusing rather than hashing a second read of possibly different bytes` } }
@@ -770,7 +1095,7 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
     return { ok: true }
   }
 
-  const prepare = (input: SyncRpcInput): SyncOutput => {
+  const prepare = async (input: SyncRpcInput): Promise<SyncOutput> => {
     sweep()
     // prepare-side evidence binding (review round 5): a commitId-carrying
     // prepare binds THIS sync to that save's retained pre-save baseline —
@@ -788,7 +1113,11 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
         return { ok: false, action: "prepare", reason: "no-coverage", message: `the commit ${input.commitId} this sync would correlate to has no retained pre-save context — the save's evidence is missing (never reconstructed); run the save flow again, or sync current state standalone (without commitId)` }
       }
     }
-    const built = buildPreview(input)
+    // fix-thought-level-native-variants (review round 2): refresh the
+    // catalog BEFORE compiling the preview — an explicit sync never
+    // compiles from a stale snapshot.
+    const refreshedLookup = (await deps.refreshModelLookup?.()) ?? null
+    const built = buildPreview(input, refreshedLookup ?? deps.modelLookup?.() ?? null)
     if (!built.ok) return built.output
     const cur = deps.epoch()
     const t = now()
@@ -912,14 +1241,22 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
       const evidence = commitEvidence(input.commitId)
       if (!evidence.ok) return fail("no-coverage", evidence.message)
     }
+    // fix-thought-level-native-variants (review round 2): refresh ONCE
+    // before verification and reuse THAT snapshot for BOTH the pre-lock
+    // and the in-lock re-plan — the in-lock segment stays synchronous (the
+    // commit lock tolerates no await gap), and a catalog change since
+    // prepare refuses at the pre-lock fingerprint compare (same binding
+    // discipline as recipe drift).
+    const refreshedLookup = (await deps.refreshModelLookup?.()) ?? null
+    const applyLookup = refreshedLookup ?? deps.modelLookup?.() ?? null
     const verifyState = (snap: SyncResolutionSnapshot): { ok: true; plans: SyncPlan[]; gc: SyncPreviewGc[] } | { ok: false; reason: SyncRejectReason; message: string } => {
       const fs = deps.rosterFs()
       const res = snap.resolution
       const family = findFamily(res, entry.familyFile)
       if (family === null) return { ok: false, reason: "stale-preview", message: `${entry.familyFile} no longer materializes as the owning family — re-prepare against current state` }
       const dirs = deps.rosterDirs()
-      const plans = planFamilySync(res, entry.familyFile, dirs)
-      const overlaps = directoryOverlapConflicts(res, plans, entry.familyFile, dirs)
+      const plans = planFamilySync(res, entry.familyFile, dirs, { modelLookup: applyLookup, fs })
+      const overlaps = directoryOverlapConflicts(res, plans, entry.familyFile, dirs, applyLookup)
       if (overlaps.length > 0) return { ok: false, reason: "directory-conflict", message: overlaps.join("; ") }
       if (planFingerprintOf(plans, hash) !== entry.planFingerprint) return { ok: false, reason: "stale-preview", message: "the planned projection changed since prepare — re-prepare against current content (a saved patch is never replayed)" }
       const gc = plans.flatMap((p) => gcCandidatesForPlan(p, fs))
@@ -943,7 +1280,7 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
     // SYNCHRONOUS (the async body runs its pre-await segment atomically):
     // no await gap exists for an event to slip through. The observer await
     // (below) happens strictly after the write.
-    const execResult = await withCommitLock(entry.familyFile, async (): Promise<SyncOutput | null> => {
+    const lockResult = await withCommitLock(entry.familyFile, async (): Promise<SyncOutput | { pending: PendingApplyConfirm } | null> => {
       const cur = deps.epoch()
       if (entry.epoch.epoch !== cur.epoch || entry.epoch.generation !== cur.generation) {
         tokens.clear()
@@ -976,6 +1313,10 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
       // Spend immediately before the write: single-use holds even when the
       // execution itself fails — the retry is a fresh prepare, never revival.
       entry.spent = true
+      // This operation's family revision: a LATER same-family apply bumps
+      // past it and supersedes this apply's pending confirmation.
+      const opRevision = (familyOpRevisions.get(foldPathOf(entry.familyFile)) ?? 0) + 1
+      familyOpRevisions.set(foldPathOf(entry.familyFile), opRevision)
       const outcome = executeRosterSync(inLock.plans, deps.rosterFs())
       const after = deps.resolvePools()
       // Post-write winner diff (disclose-only): the before side is the
@@ -1086,67 +1427,53 @@ export function createConfigRpcSyncHandler(deps: ConfigRpcSyncDeps): (input: unk
       if (typeof observer !== "function") {
         return { ...base, outcome: "unconfirmed", applied: false, appliedStatus: { status: "unconfirmed", observedBy: null, confirmedIds: [], removedConfirmedIds: [], unconfirmedIds: [...changedIds, ...erroredIds, ...removedIds] } }
       }
-      let rows: NativeAgentRow[] | null = null
-      try {
-        rows = await observer()
-      } catch {
-        rows = null
-      }
-      if (rows === null) {
+      // Write errors are PERMANENT (the bytes never landed — the hard gate
+      // of review round 6): re-observing cannot converge them, so NO
+      // confirmation loop runs for an errored order.
+      if (erroredIds.length > 0 || outcome.errors.length > 0) {
         return { ...base, outcome: "unconfirmed", applied: false, appliedStatus: { status: "unconfirmed", observedBy: null, confirmedIds: [], removedConfirmedIds: [], unconfirmedIds: [...changedIds, ...erroredIds, ...removedIds] } }
       }
-      const byId = new Map<string, NativeAgentRow>()
-      for (const row of rows) {
-        // ONE malformed row makes the WHOLE observation unusable (review
-        // round 6): a row without a non-empty string id — e.g. a
-        // {name}-shaped drift — must never be silently skipped, or a
-        // pure-delete sync would misread an unobservable host as "id gone"
-        // and report removedConfirmed. Fail the observation to unconfirmed.
-        if (row === null || typeof row !== "object" || typeof row.id !== "string" || row.id.trim() === "") {
-          return { ...base, outcome: "unconfirmed", applied: false, appliedStatus: { status: "unconfirmed", observedBy: null, confirmedIds: [], removedConfirmedIds: [], unconfirmedIds: [...changedIds, ...erroredIds, ...removedIds] } }
-        }
-        byId.set(row.id, row)
+      // LIVE-HOST CONVERGENCE (probe archive/2026-12-02-joint-fix-e2e
+      // search-apply-confirm-race-probe-applyprobe-*.json,
+      // reviewer-confirmed): after ONE apply on a live host (same PID) the
+      // agent row surface converged LATE — apply+1258ms unconfirmed with
+      // zero write errors, +1274ms the first external list still missed all
+      // targets, +1541ms the next list carried every target with all three
+      // faces true in ONE snapshot. A single immediate observation reads too
+      // early. FREEZE the observation contract here — epoch/generation, the
+      // scope binding (owner/path/location/anchor), this operation's family
+      // revision, and the three expected faces per changed id — and confirm
+      // BOUNDED and READ-ONLY after this lock releases
+      // (boundedReconfirm): one complete snapshot per round; supersession
+      // and deadline exhaustion are unconfirmed. No write replay, no
+      // evidence stitching, no sleep under the lock.
+      const pending: PendingApplyConfirm = {
+        base,
+        observer,
+        epoch: cur,
+        scope: input.scope,
+        sessionID: input.sessionID,
+        familyFile: entry.familyFile,
+        observedLocation: entry.observedLocation,
+        anchor: entry.anchor,
+        opRevision,
+        changed: changedNative.map((c) => ({
+          nativeId: nativeIdOfPlanFile(c.plan, { matId: c.matId, fileName: c.fileName }),
+          model: modelStringFromContent(c.content),
+          system: compiledBodyOf(c.content),
+          permissions: compiledPermissionFaceOf(c.content),
+        })),
+        removedIds,
+        changedIds,
+        erroredIds,
       }
-      const confirmedIds: string[] = []
-      const unconfirmedIds: string[] = []
-      for (const c of changedNative) {
-        const nativeId = nativeIdOfPlanFile(c.plan, { matId: c.matId, fileName: c.fileName })
-        const row = byId.get(nativeId)
-        // Unknown ≠ success: every compiled face entry must be observed by a
-        // global rule with the matching effective (last) effect — no
-        // shape-default vacuous pass, specific-resource rules prove nothing
-        // about the global identity.
-        const observed =
-          row !== undefined &&
-          modelObserved(modelStringFromContent(c.content), row.model) &&
-          systemObserved(compiledBodyOf(c.content), row.system) &&
-          permissionsObserved(compiledPermissionFaceOf(c.content), row.permissions)
-        if (observed) confirmedIds.push(nativeId)
-        else unconfirmedIds.push(nativeId)
-      }
-      const removedConfirmedIds = removedIds.filter((id) => !byId.has(id))
-      const removedUnconfirmed = removedIds.filter((id) => byId.has(id))
-      // Hard gate (round-6): ANY execution error forbids an applied verdict,
-      // even an error that cannot be attributed to a specific plan file
-      // (mkdir/readdir failures land in errors without a plan-file prefix).
-      const allConfirmed = unconfirmedIds.length === 0 && removedUnconfirmed.length === 0 && erroredIds.length === 0 && outcome.errors.length === 0
-      return {
-        ...base,
-        outcome: allConfirmed ? "applied" : "unconfirmed",
-        applied: allConfirmed,
-        appliedStatus: {
-          status: allConfirmed ? "applied" : "unconfirmed",
-          observedBy: "host-agent-list",
-          confirmedIds,
-          removedConfirmedIds,
-          unconfirmedIds: [...unconfirmedIds, ...erroredIds, ...removedUnconfirmed],
-        },
-      }
+      return { pending }
     })
-    if (execResult === null) {
+    if (lockResult === null) {
       // Unreachable (every branch returns); kept as a fail-closed guard.
       return { ok: false, action: "apply", reason: "unavailable", message: "sync execution produced no verdict — nothing is claimed" }
     }
+    const execResult: SyncOutput = "pending" in lockResult ? await boundedReconfirm(lockResult.pending) : lockResult
     // Same-epoch receipt annotation (deps.attachSyncOutcome → the store's
     // attachSyncOutcome): the outcome SUMMARY rides the saved receipt without
     // reviving anything. An unknown commitId is disclosed, never fatal.

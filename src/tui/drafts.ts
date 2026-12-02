@@ -5,7 +5,7 @@
 // stay in memory until the user explicitly confirms Save & Sync; nothing
 // here writes. Pure functions over a plain state object.
 
-import { levelSupportFor } from "../model-catalog.ts"
+import { levelSupportFor, splitModelVariant } from "../model-catalog.ts"
 import type { CatalogView } from "./catalog.ts"
 import { validateOverrideDraft, validateWorkerDraft, type DraftValidation, type EntryDraft } from "../forge-config-edit.ts"
 import type { ForgeConfigFinding } from "../forge-config.ts"
@@ -171,7 +171,11 @@ export function rebaseUpdateDraft(
 // until reconfirmed. Returns the OLD level's verdict on the NEW model.
 export function levelVerdictAfterModelChange(draft: EntryDraft, catalog: CatalogView): { needsReconfirmation: boolean; note: string } | null {
   if (draft.mode !== "pinned" || !draft.model || !draft.thoughtLevel || !draft.model.includes("/")) return null
-  const [providerID, modelID] = splitModelId(draft.model)
+  const [providerID, rawModelID] = splitModelId(draft.model)
+  // The lookup keys on the BASE identity — an embedded `#variant` suffix is
+  // the legacy authoring form, never part of the catalog identity (review
+  // round 2).
+  const { base: modelID } = splitModelVariant(rawModelID)
   const verdict = levelSupportFor(catalog.lookup(providerID, modelID), draft.thoughtLevel)
   return verdict.supported ? { needsReconfirmation: false, note: `"${draft.thoughtLevel}" is an observed variant of ${draft.model}` } : { needsReconfirmation: true, note: verdict.note }
 }

@@ -1,8 +1,13 @@
 import { stopNative, STOP_LIST_LIMIT } from "./src/stop-native.ts"
-import { authorizedSearch, ambiguousSearchPath, jsGrep, type SearchInput, type SearchInvocation, type SearchMatch } from "./src/search-authorized.ts"
-import { strictGlobToRegExp, matchGlob, MAX_FILE_BYTES } from "./src/search-js.ts"
-import { resolveRgBinary } from "./src/search-core.ts"
-import { spawnSync } from "node:child_process"
+import { authorizedSearch, ambiguousSearchPath, SearchStopped, type SearchInput, type SearchInvocation, type SearchKind, type SearchMatch } from "./src/search-authorized.ts"
+import { strictGlobToRegExp, globToRegExp, matchGlob, MAX_FILE_BYTES } from "./src/search-js.ts"
+import { resolveRgBinaryAsync, type RgResolution } from "./src/search-core.ts"
+import { runRg, readBounded } from "./src/search-engine.ts"
+import { createRgJsonStream } from "./src/search-rgstream.ts"
+import { JsGrepEngine } from "./src/search-worker.ts"
+import { acquireEngineSlot, releaseEngineSlot } from "./src/search-pool.ts"
+import { spawn, type ChildProcess } from "node:child_process"
+import { lstat as lstatAsync, readdir as readdirAsync, realpath as realpathAsync, open as openAsync, readFile as readFileAsync } from "node:fs/promises"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { classifyGoalActivity, hasIdleBackgroundShell, idleBackgroundKnown, settledGoalRounds, observeGoalActivity, rememberGoalCheck, type GoalActivity } from "./src/goal-activity.ts"
 import type { ToolDefinition } from "@opencode-ai/plugin"
@@ -63,9 +68,10 @@ import { loadModelsDevSnapshot, modelDepthShape, parseIdentity, modelsDevCacheDi
 import { validateCrewReport, crewAcceptedRound, crossCheckCrewEvidence, type CrewRound, type CrewCloseEvidence, type CrewSubtask, type CrewSubtaskReport } from "./src/crew-gate.ts"
 import { createNativeChildTracker, nativeChildDigestLine, nativeChildEventOutcome, nativeSessionBusy, walkNativeChildren, type NativeChildClient, type NativeChildOutcome, type NativeChildWalkView } from "./src/native-child-gate.ts"
 import { forgeAgentDef, effectiveReadonlyShape } from "./src/dispatch-tiers.ts"
-import { applyDepthTranslation, resolvePinnedDepth, type DepthChannel, type DepthTranslation } from "./src/dispatch-depth.ts"
+import { applyDepthTranslation, cleanupConflictingReasoningKeys, resolvePinnedDepth, depthTurnDecision, type DepthChannel, type DepthFreezeEntry, type DepthTranslation, type DepthTurn } from "./src/dispatch-depth.ts"
 import { legacyDispatchEnvFindings, createForgeConfigLoader, createPoolResolver, forgeConfigPaths, parseForgeJsonc, parseTopLevelKnobs, poolFileCompliance, recipeFileStat, sanitizeNamespace, type ForgeAgentDef, type ForgeMaterializeKnob, type LoadedForgeConfig, type PoolResolution } from "./src/forge-config.ts"
-import { agentDirFor, rosterAgentDirFor, compileResolvedRosterEntry, executeRosterSync, globalAgentDirFor, planOverrideSync, overrideSyncFindings, planRosterSync, staleCheckForPool, NATIVE_TOOL_VOCAB, VARIANT_DEPTH_WORDS, type RosterFsDeps, type SyncPlan } from "./src/roster-compile.ts"
+import { agentDirFor, rosterAgentDirFor, compileResolvedRosterEntry, executeRosterSync, globalAgentDirFor, planOverrideSync, overrideSyncFindings, planRosterSync, preserveOfflineVariantInPlan, staleCheckForPool, NATIVE_TOOL_VOCAB, type RosterFsDeps, type SyncPlan } from "./src/roster-compile.ts"
+import { normalizeCatalog, catalogLookup, splitModelVariant, projectVariant, overlayConfirmsWord, overlayReasoningOf, variantOverlayOf, createHostCatalogState, refreshHostCatalogState, type HostCatalogState, type ModelLookup } from "./src/model-catalog.ts"
 import { forgeConfigRpcDefinition } from "./rpc.ts"
 import { createConfigRpcStore } from "./src/config-rpc-protocol.ts"
 import { createConfigRpcHostDeps, currentConfigRpcEpoch, rotateConfigRpcEpoch, type ConfigScopeAccessors } from "./src/config-rpc-host.ts"
@@ -547,20 +553,70 @@ function readGlobalKnobs(path: string, deps?: { readFile?: (path: string) => str
 // recipe's `override` node (builtin-override) rides the same pass: its
 // entries compile into the host's GLOBAL agent dir (globalAgentDirFor —
 // OPENCODE_CONFIG_DIR-aware) as non-namespaced lowercase files.
-function runRosterSync(): { lines: string[]; errorCount: number } {
+// `binding` (review round 3 P1-4) is the INVOCATION's catalog state — for the
+// forge_sync tool, the session's host location's own state; null (v1 host,
+// unattributable session) means catalog-unavailable: offline D3 semantics
+// plus the disclosure line below, never another location's snapshot.
+async function runRosterSync(binding: HostCatalogBinding | null): Promise<{ lines: string[]; errorCount: number }> {
   const resolution = resolvePools()
+  // fix-thought-level-native-variants (review round 2): an EXPLICIT sync
+  // refreshes the catalog FIRST (bounded) — never compiles from a stale
+  // snapshot when the host can answer. v1 hosts (no ctx bound) keep the
+  // null snapshot → D3 offline semantics. Compile findings ride the
+  // disclosure.
+  if (binding !== null) await refreshHostCatalogBounded(binding)
+  // The CALLER's binding governs only the invocation's OWN domain — the
+  // global recipe family and the override channel (the global layer is
+  // visible from every location, and this invocation IS its attribution).
+  // A WORKSPACE family binds to the state registered by the anchor that
+  // OWNS its recipe file (review round 4, item 2): the caller's snapshot
+  // must never compile another location's family, and an inactive or
+  // ambiguous family location compiles OFFLINE (catalog-unavailable) —
+  // never with another location's catalog.
+  const globalPoolFile = globalPoolPathOf()
+  const callerLookup = binding ? binding.state.lookup : null
+  const familyBindingOf = (file: string): HostCatalogBinding | null => {
+    if (foldPath(file) === foldPath(globalPoolFile)) return binding
+    for (const anchor of hostAnchors) {
+      if (foldPath(forgeConfigPaths({ projectDir: anchor }).project) !== foldPath(file)) continue
+      return hostCatalogBindingForDirectory(anchor)
+    }
+    return null
+  }
+  const familyLookupOf = (file: string): ModelLookup | null => familyBindingOf(file)?.state.lookup ?? null
+  const compileFindings: string[] = []
   const overrideDir = globalAgentDirFor({ homeDir: process.env.FORGE_TEST_FORGE_HOME ?? homedir(), configDir: process.env.OPENCODE_CONFIG_DIR })
   const rosterDirs = { globalPoolFile: globalPoolPathOf(), globalAgentDir: overrideDir }
   const overridePlan = resolution
     ? planOverrideSync(resolution.overrides ?? {}, {
         dir: overrideDir,
-        recipeFile: globalPoolPathOf(),
+        recipeFile: globalPoolFile,
+        modelLookup: callerLookup ?? undefined,
+        findings: compileFindings,
       })
     : null
   if (!resolution) {
     return { lines: ["[forge:sync] No forge.json recipe is visible to this host — nothing to compile (the recipe is the authority; native files are only its projection)."], errorCount: 0 }
   }
   const missingRecipeNotes: string[] = []
+  // Staleness offline-ness is judged PER IDENTITY (review round 3 P1-6): a
+  // non-null lookup that simply does not KNOW this entry's model compiles
+  // the same offline way for that entry, and its compiled `#variant` casing
+  // must survive the comparison (the swap guard), not be flagged stale.
+  const expectedOfflineOf = (matId: string): boolean => {
+    const lookup = familyLookupOf(resolution.agents[matId]?.file ?? globalPoolFile)
+    if (lookup === null) return true
+    const def = resolution.agents[matId]?.def
+    const base = typeof def?.model === "string" ? splitModelVariant(def.model).base : ""
+    const id = base === "" ? null : parseIdentity(base)
+    return id === null || lookup(id.provider, id.model) === undefined
+  }
+  const overrideOfflineOf = (id: string): boolean => {
+    const def = resolution.overrides?.[id]
+    const base = typeof def?.model === "string" ? splitModelVariant(def.model).base : ""
+    const oid = base === "" ? null : parseIdentity(base)
+    return callerLookup === null || oid === null || callerLookup(oid.provider, oid.model) === undefined
+  }
   const candidateFiles = new Set([globalPoolPathOf(), ...observedRecipeFiles, ...hostAnchors.map((anchor) => forgeConfigPaths({ projectDir: anchor }).project)])
   for (const file of candidateFiles) {
     const fixtureRoot = process.env.FORGE_TEST_FIXTURE_ROOT
@@ -569,14 +625,14 @@ function runRosterSync(): { lines: string[]; errorCount: number } {
       if (isAbsolute(rel) || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\")) continue
     }
     if (recipeFileStat(file) !== null) continue
-    const verdict = staleCheckForPool(file, [], realRosterFs(), rosterContentOf(resolution), rosterAgentDirFor(file, rosterDirs))
+    const verdict = staleCheckForPool(file, [], realRosterFs(), rosterContentOf(resolution, (matId) => familyLookupOf(resolution.agents[matId]?.file ?? file)), rosterAgentDirFor(file, rosterDirs), thoughtLevelOfResolution(resolution), expectedOfflineOf)
     if (verdict.stale) missingRecipeNotes.push(`  finding [warn]: ${verdict.reason}; restore the recipe or explicitly manage its generated files (sync leaves them untouched).`)
   }
   if (resolution.families.length === 0 && overridePlan === null) {
     return { lines: ["[forge:sync] No forge.json recipe is visible to this host — nothing to compile (the recipe is the authority; native files are only its projection).", ...missingRecipeNotes], errorCount: 0 }
   }
   const recipeUsable = (file: string) => recipeFileStat(file) !== null && !resolution.findings.some((f) => (f.code === "config-parse-error" || f.code === "config-not-object") && f.message.startsWith(`${file}:`))
-  const plans: SyncPlan[] = planRosterSync(resolution, rosterDirs).filter((p) => recipeUsable(p.family.file))
+  const plans: SyncPlan[] = planRosterSync(resolution, { ...rosterDirs, modelLookup: callerLookup ?? undefined, modelLookupOf: (family) => familyLookupOf(family.file) ?? undefined, findings: compileFindings }).filter((p) => recipeUsable(p.family.file))
   // builtin-override (E2E scenario-6 fix): the override channel ALWAYS rides
   // the sync — planOverrideSync returning null (no ACTIVE entries) becomes an
   // empty plan, which is exactly the DEACTIVATION pass: the executor's
@@ -584,15 +640,29 @@ function runRosterSync(): { lines: string[]; errorCount: number } {
   // wants. Hand-written files never carry the marker and are never touched;
   // when nothing is configured and nothing stale exists the pass is a no-op
   // (one readdir + marker check, zero writes).
-  if (recipeUsable(globalPoolPathOf())) plans.push(overridePlan ?? { kind: "override", dir: overrideDir, files: [] })
-  const outcome = executeRosterSync(plans, realRosterFs())
-  const lines = [`[forge:sync] Compiled ${plans.reduce((n, p) => n + p.files.length, 0)} roster file(s) across ${plans.filter((p) => p.files.length > 0).length} pool(s):`, ...missingRecipeNotes]
+  if (recipeUsable(globalPoolFile)) plans.push(overridePlan ?? { kind: "override", dir: overrideDir, files: [] })
+  // Review round 4 (item 6): an OFFLINE plan must not STRIP an untouched
+  // artifact's online-cased `#variant` when a sibling's real drift triggers
+  // the write — the executed plan re-adopts each target artifact's own
+  // model value under the swap guard BEFORE writing.
+  const rosterFs = realRosterFs()
+  const preservedPlans = plans.map((p) =>
+    p.kind === "family"
+      ? preserveOfflineVariantInPlan(p, rosterFs, thoughtLevelOfResolution(resolution), expectedOfflineOf)
+      : preserveOfflineVariantInPlan(p, rosterFs, (id) => resolution.overrides?.[id]?.thoughtLevel, overrideOfflineOf),
+  )
+
+  const outcome = executeRosterSync(preservedPlans, rosterFs)
+  const lines = [`[forge:sync] Compiled ${preservedPlans.reduce((n, p) => n + p.files.length, 0)} roster file(s) across ${preservedPlans.filter((p) => p.files.length > 0).length} pool(s):`, ...missingRecipeNotes]
   if (foldPath(agentDirFor(rosterDirs.globalPoolFile)) !== foldPath(overrideDir)) lines.push(`  global artifacts use ${overrideDir}; former recipe-sibling path ${agentDirFor(rosterDirs.globalPoolFile)} is not scanned or cleaned by this global sync.`)
   if (outcome.created.length) lines.push(`  created: ${outcome.created.join(", ")}`)
   if (outcome.updated.length) lines.push(`  updated: ${outcome.updated.join(", ")}`)
   if (outcome.unchanged.length) lines.push(`  unchanged: ${outcome.unchanged.length} file(s) already current`)
   if (outcome.gced.length) lines.push(`  gc'd (entries removed from the recipe): ${outcome.gced.join(", ")}`)
   if (outcome.errors.length) lines.push(`  errors: ${outcome.errors.join("; ")}`)
+  // Catalog-projection findings (D3/D4 disclosures) ride the sync output,
+  // bounded like the RPC preview (16).
+  for (const m of compileFindings.slice(0, 16)) lines.push(`  finding [warn] compile-catalog: ${m}`)
   // Recipe findings ride the sync disclosure (E2E scenario-9 fix): the
   // resolver's warn/error findings — e.g. a workspace-layer `override` node
   // being ignored by design (global-only, D1) — must be SEEN, not swallowed.
@@ -607,21 +677,42 @@ function runRosterSync(): { lines: string[]; errorCount: number } {
   return { lines, errorCount: outcome.errors.length + resolution.findings.filter((f) => f.level === "error").length }
 }
 
-// Content oracle for the staleness gate: use exactly the sync compiler.
-function rosterContentOf(resolution: PoolResolution): (matId: string) => string {
+// Content oracle for the staleness gate: use exactly the sync compiler,
+// against the INVOCATION's catalog state (explicit param — review round 3
+// P1-4: no module-global lookup read).
+function rosterContentOf(resolution: PoolResolution, lookupOf: (matId: string) => ModelLookup | null): (matId: string) => string {
   const globalPoolFile = globalPoolPathOf()
-  return (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile }).content
+  return (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile, modelLookup: lookupOf(matId) ?? undefined }).content
+}
+
+// The recipe thoughtLevel per materialized id — the D3 staleness-safety
+// input (an artifact compiled ONLINE keeps its `#variant` when the offline
+// recompile yields bare and the variant case-folds to the recipe's word).
+function thoughtLevelOfResolution(resolution: PoolResolution): (matId: string) => string | undefined {
+  return (matId) => resolution.agents[matId]?.def.thoughtLevel
 }
 
 // Staleness refusal for the crew gate (design D4): native mode refuses
 // registration when the session's roster artifacts are stale, with the
 // one-step fix (same gate language family as the compliance refusal).
+// Review round 3 (P1-4): the catalog state is bound by the ANCHOR — the
+// invocation's own session location — never a module-global lookup. No
+// registered state for this location → offline D3 semantics (catalog-
+// unavailable), never another location's snapshot.
 function rosterStaleRefusal(anchor: string | null): string | null {
   const resolution = resolvePools()
   const poolFile = anchor ? sessionPoolFileOf(anchor) : null
   const fam = resolution?.families.find((f) => foldPath(f.file) === foldPath(poolFile ?? globalPoolPathOf()))
   const file = fam ? fam.file : poolFile
-  const verdict = staleCheckForPool(file, fam ? fam.materializedIds : [], realRosterFs(), resolution ? rosterContentOf(resolution) : undefined, file === null ? undefined : rosterAgentDirFor(file, { globalPoolFile: globalPoolPathOf(), globalAgentDir: globalAgentDirFor({ homeDir: process.env.FORGE_TEST_FORGE_HOME ?? homedir(), configDir: process.env.OPENCODE_CONFIG_DIR }) }))
+  const modelLookup = hostCatalogBindingForDirectory(anchor)?.state.lookup ?? null
+  const expectedOfflineOf = (matId: string): boolean => {
+    if (modelLookup === null) return true
+    const def = resolution?.agents[matId]?.def
+    const base = typeof def?.model === "string" ? splitModelVariant(def.model).base : ""
+    const id = base === "" ? null : parseIdentity(base)
+    return id === null || modelLookup(id.provider, id.model) === undefined
+  }
+  const verdict = staleCheckForPool(file, fam ? fam.materializedIds : [], realRosterFs(), resolution ? rosterContentOf(resolution, () => modelLookup) : undefined, file === null ? undefined : rosterAgentDirFor(file, { globalPoolFile: globalPoolPathOf(), globalAgentDir: globalAgentDirFor({ homeDir: process.env.FORGE_TEST_FORGE_HOME ?? homedir(), configDir: process.env.OPENCODE_CONFIG_DIR }) }), resolution ? thoughtLevelOfResolution(resolution) : undefined, expectedOfflineOf)
   if (!verdict.stale) return null
   return (
     `[forge:crew] Roster stale refused: this session's native roster artifacts are out of date with the recipe — ${verdict.reason}. ` +
@@ -880,7 +971,94 @@ const depthFindingNotes = new Map<string, string>()
 // D2: dead ends freeze too — a no-mapping first resolution lands as
 // { translation: null }, so the session keeps injecting nothing for its
 // whole lifetime; only sessions created after the config edit re-resolve.
-const sessionDepths = new Map<string, { translation: DepthTranslation | null }>()
+// fix-thought-level-native-variants D5: the frozen entry records the model
+// identity it was resolved against AND (review round 3 P1-1) the EXACT
+// variant string + authority flags of that resolution — a replay stamps the
+// frozen string verbatim every turn, and a pinned-model swap re-resolves
+// with the FROZEN word (a mid-session recipe edit never hijacks the
+// session). The decision state machine lives in src/dispatch-depth.ts
+// (depthTurnDecision); the legacy shape (no modelKey) replays untouched.
+type SessionDepthEntry = DepthFreezeEntry | {
+  translation: DepthTranslation | null
+  modelKey?: string
+  thoughtLevel?: string
+  variantDecision?: "observed" | "declined"
+}
+const sessionDepths = new Map<string, SessionDepthEntry>()
+
+// fix-thought-level-native-variants (D2): the HOST-OBSERVED catalog snapshot
+// feeding exact variant projection. Refreshed best-effort over the official
+// ctx.model.list domain (guarded like agent.list — the {data: [...]} wrapper
+// or a bare array are both accepted; a drifted host, a throw, or a malformed
+// page keeps the PREVIOUS snapshot and every projection degrades to the D3
+// offline semantics). v1 hosts never populate any state (no model domain) —
+// bare-word compile + disclosure, exactly as before this change.
+// Review round 3 (P1-4): NO module-global last-writer snapshot. Each setup
+// owns a HostCatalogState (src/model-catalog.ts) keyed by ITS observed
+// location; consumers bind by the CURRENT invocation's location — a context
+// hook by its own registration closure, a tool call by the session's HOST
+// location (the registering client's session record walk — toolCtx carries
+// only a reliable sessionID), the RPC sync by this registration's
+// ctx.location.directory (probe-proven per-location dispatch). An
+// unresolvable location never borrows another location's state: it degrades
+// to catalog-unavailable with the standard disclosures (D3), never a
+// cross-location value.
+type HostCatalogBinding = { state: HostCatalogState; ctx: V2PluginContext }
+const hostCatalogBindings = new Map<string, HostCatalogBinding>()
+// v2.4.0 Location.Info carries workspaceID (D9): two setups can share one
+// directory under DIFFERENT workspaces, so the binding key is
+// directory+workspaceID and a directory-only match is answered only when
+// exactly ONE state is registered under that directory — otherwise the
+// attribution is ambiguous and the consumer gets catalog-unavailable
+// (review round 3), never an arbitrary workspace's state.
+function hostCatalogKey(dir: string, workspaceID: string | null | undefined): string {
+  return `${foldPath(dir)}\u0000${typeof workspaceID === "string" ? workspaceID : ""}`
+}
+function v2SetupLocation(ctx: V2PluginContext): { directory: string; workspaceID: string | null } {
+  try {
+    const reader = ctx.location?.directory
+    const v = typeof reader === "function" ? (reader as () => unknown)() : reader
+    if (typeof v === "string" && v.trim() !== "" && !isRootish(v)) {
+      const ws = ctx.location as { workspaceID?: unknown } | undefined
+      return { directory: v, workspaceID: typeof ws?.workspaceID === "string" && ws.workspaceID !== "" ? ws.workspaceID : null }
+    }
+  } catch {
+    // Drifted location access: fail closed (no binding).
+  }
+  return { directory: "", workspaceID: null }
+}
+// Directory-only resolution (session-record walks carry no workspaceID).
+function hostCatalogBindingForDirectory(dir: string | null | undefined): HostCatalogBinding | null {
+  if (typeof dir !== "string" || dir.trim() === "") return null
+  const key = foldPath(dir)
+  let hit: HostCatalogBinding | null = null
+  for (const [k, binding] of hostCatalogBindings) {
+    if (k.split("\u0000")[0] !== key) continue
+    if (hit !== null) return null // ambiguous: same directory, different workspaces
+    hit = binding
+  }
+  return hit
+}
+async function hostCatalogBindingForSession(anchorClient: V2AnchorReader, sessionID: string): Promise<HostCatalogBinding | null> {
+  // Review round 4 (item 1): the walk MUST go through the ADAPTED anchor
+  // client (v2AnchorClient — the flat-{sessionID} -> {path:{id}}
+  // translation), never the raw ctx: the raw v2 session.get takes a flat
+  // {sessionID} and would silently fail every {path:{id}} probe, degrading
+  // every forge_sync to offline even when the host could answer.
+  const location = await hostSessionDirectory(anchorClient, sessionID)
+  return hostCatalogBindingForDirectory(location)
+}
+function refreshHostCatalog(binding: HostCatalogBinding, ms = 2_000): Promise<void> {
+  const domain = binding.ctx.model
+  const list = domain !== null && typeof domain === "object" && typeof domain.list === "function" ? domain.list.bind(domain) : null
+  return refreshHostCatalogState(binding.state, list, ms)
+}
+// Bounded refresh for sync paths: a drifted/hung model domain must never
+// hang forge_sync or the RPC sync — the race settles with whatever cache
+// exists after the budget.
+function refreshHostCatalogBounded(binding: HostCatalogBinding, ms = 2_000): Promise<void> {
+  return Promise.race([refreshHostCatalog(binding).catch(() => {}), new Promise<void>((resolve) => setTimeout(resolve, ms))])
+}
 
 // Provider option-shape families (inherited from the dispatch era). Explicit
 // and conservative: an unknown provider id injects NOTHING — never guessed.
@@ -926,18 +1104,21 @@ function resolveDepthChannel(providerID: string, modelID: string): DepthChannel 
   // Family gate FIRST (postrelease-hardening D1): for anthropic, the
   // empirical transport matrix outranks whatever the catalog carries. The
   // matrix keys on the model id only — non-catalog ids (`-sandbox` suffixes
-  // etc.) ride it identically, matching the existing E2E posture.
+  // etc.) ride it identically, matching the existing E2E posture. The
+  // `docs` domain rides ONLY the two G4b doc-verified families: a disable
+  // emitted on any other endpoint (catalog shape, zai toggle, unknown
+  // relay) is disclosed unverified — never claims the docs evidence.
   if (dispatchProviderFamily(providerID) === "anthropic") {
-    return isAdaptiveAnthropic(modelID) ? { kind: "adaptive-effort" } : { kind: "budget" }
+    return isAdaptiveAnthropic(modelID) ? { kind: "adaptive-effort", docs: "anthropic" } : { kind: "budget", docs: "anthropic" }
   }
   const shape = modelDepthShape(modelsDevCatalog, `${providerID}/${modelID}`)
   if (shape) {
-    if (shape.shape === "effort") return { kind: "effort", ladder: shape.ladder }
-    if (shape.shape === "toggle") return { kind: "toggle" }
-    return { kind: "budget" }
+    if (shape.shape === "effort") return dispatchProviderFamily(providerID) === "openai" ? { kind: "effort", ladder: shape.ladder, docs: "openai" } : { kind: "effort", ladder: shape.ladder }
+    if (shape.shape === "toggle") return dispatchProviderFamily(providerID) === "anthropic" ? { kind: "toggle", docs: "anthropic" } : { kind: "toggle" }
+    return dispatchProviderFamily(providerID) === "anthropic" ? { kind: "budget", docs: "anthropic" } : { kind: "budget" }
   }
   const family = dispatchProviderFamily(providerID)
-  if (family === "openai") return { kind: "effort", ladder: null }
+  if (family === "openai") return { kind: "effort", ladder: null, docs: "openai" }
   if (family === "zai") return { kind: "toggle" }
   // Unknown endpoint (custom relay, any provider x any protocol): default to
   // the effort word channel — pass-through territory, provider judges.
@@ -2712,7 +2893,12 @@ const forgeSyncTool = tool({
   args: {},
   execute: async (_args, context) => {
     noteToolAgent(context)
-    const { lines, errorCount } = runRosterSync()
+    // Review round 3 (P1-4): the v2 wrapper binds THIS invocation's catalog
+    // state by the session's HOST location (unattributable → null = offline
+    // semantics + disclosure; never another location's snapshot). On a v1
+    // host the field is absent → null, exactly the pre-change behavior.
+    const binding = (context as { catalogBinding?: HostCatalogBinding | null } | undefined)?.catalogBinding ?? null
+    const { lines, errorCount } = await runRosterSync(binding)
     return {
       title: errorCount > 0 ? "forge sync: completed with errors" : "forge sync: roster compiled",
       output: lines.join("\n"),
@@ -3779,7 +3965,10 @@ function scheduleIdleContinuation(client: GoalClient, sessionID: string, debounc
 // session.deleted harvest (change v2-plugin-api-port task 5.1): the ONE
 // core both hosts call — the v1 event hook and the v2 event subscription
 // share it verbatim (parity by reuse) and evict session-bounded maps.
+const pendingDepthStores = new Set<Map<string, V2PendingDepth>>()
+
 function harvestSessionEnd(sessionID: string): void {
+  for (const store of pendingDepthStores) store.delete(sessionID)
   // The frozen depth translation dies with its session (bounded table).
   sessionDepths.delete(sessionID)
   // Same for the agent-family map (tool-partition).
@@ -3859,6 +4048,13 @@ type V2PluginContext = {
     // honest default), never a throw.
     list?(input?: unknown, opts?: unknown): Promise<unknown>
   }
+  // fix-thought-level-native-variants (D2): model catalog observation for the
+  // exact variant projection. The domain KEY is probe-proven present on
+  // 2.4.2 server ctx; the list() METHOD shape mirrors the agent.list
+  // AgentDomain pattern ({data: [...]} | array). GUARDED — a drifted host
+  // without it leaves the snapshot empty (D3 offline semantics), never a
+  // throw.
+  model?: { list?(input?: unknown, opts?: unknown): Promise<unknown> }
   tool?: {
     transform?(cb: (editor: V2ToolEditor) => void): Promise<unknown>
     hook?(name: string, cb: (event: unknown) => void): unknown
@@ -4141,6 +4337,9 @@ function nameDefaultDirectory(wrapped: { content: unknown; title?: unknown }, de
 // production path.
 export const __sessionAnchorTestSurface = {
   hostSessionDirectory,
+  // review round 4: tests hand anchors the way production does — through the
+  // flat-{sessionID} adapter (the v2 host session domain has no {path:{id}}).
+  v2AnchorClient: (ctx: V2PluginContext): V2AnchorReader => v2AnchorClient(ctx),
   resolveSessionAnchorForPools,
   workspacePoolOf: sessionPoolFileOf,
   resolvePools,
@@ -4568,88 +4767,151 @@ function v2RegisterToolHooks(ctx: V2PluginContext, anchorClient: { session?: { g
 // Session seams (task 4.2) — ctx.session.hook("prompt"/"context"/"compaction")
 // ---------------------------------------------------------------------------
 
+// Shared per-request depth decision (task 3.2): BOTH seams that own the
+// depth tuple — the PRE-resolution `experimental.model.resolve` hook and the
+// `context` hook — drive the SAME depthTurnDecision state machine over the
+// SAME frozen sessionDepths tuple. Resolve stages a request-local candidate;
+// context confirms it only after successful host resolution.
+type V2DepthDecision = { turn: DepthTurn; agentId: string; pinIdentity: { provider: string; model: string } | null }
+type V2PendingDepth = { decision: V2DepthDecision; providerID: unknown; id: unknown; variant: unknown; skip?: boolean }
+
+function v2DepthDecisionFor(
+  sessionID: string,
+  agentName: string,
+  o: Record<string, unknown>,
+  catalogState: HostCatalogState | null,
+): V2DepthDecision {
+  const agentId = agentName.slice("forge-".length)
+  // Runtime model pin (v2-runtime-model-pin): the draft model field is
+  // V1-only (the host's /api/agent encoder 500s on it), so the pin applies
+  // per request. Resolve fresh per request (hot-apply); malformed pins skip
+  // silently (D3).
+  const pinnedDef: ForgeAgentDef | undefined = resolvePools()?.agents[agentId]?.def
+  // D7 sentinels (probe G2): an UNSET pin is absent/undefined/""/"default"
+  // — the host normalizes variant "default" to unset, while an explicit
+  // "none" is a real pin (the disable word), never aliased to unset.
+  const recipeDepthRaw = typeof pinnedDef?.thoughtLevel === "string" ? pinnedDef.thoughtLevel.trim().toLowerCase() : ""
+  const recipeDepth = recipeDepthRaw === "" || recipeDepthRaw === "default" ? "" : recipeDepthRaw
+  // The payload's PRE-REWRITE variant (review round 3 P1-2: the decision
+  // must see the host-resolved variant, never a mutated one — a preserved
+  // incoming casing replays the ORIGINAL string).
+  const incomingVariant = typeof (o.model as { variant?: unknown } | undefined)?.variant === "string"
+    ? (o.model as { variant: string }).variant
+    : undefined
+  // The payload's PRE-REWRITE identity (review round 4, item 3): an
+  // incoming variant belongs to THIS model — the preserve rule must
+  // never carry it onto a different pinned identity.
+  const preModel = o.model as { providerID?: unknown; modelID?: unknown; id?: unknown } | undefined
+  const preProvider = typeof preModel?.providerID === "string" ? preModel.providerID : ""
+  const preModelID = typeof preModel?.modelID === "string" ? preModel.modelID : typeof preModel?.id === "string" ? preModel.id : ""
+  const incomingIdentity = preProvider !== "" && preModelID !== "" ? `${preProvider}/${preModelID}` : ""
+  const pinSplit = typeof pinnedDef?.model === "string" ? splitModelVariant(pinnedDef.model) : { base: "", embeddedVariant: undefined as string | undefined }
+  const pinIdentity = pinSplit.base === "" ? null : parseIdentity(pinSplit.base)
+  const pinnedKey = pinIdentity ? `${pinIdentity.provider}/${pinIdentity.model}` : ""
+  // THIS registration's own catalog state — the session hooks run on the
+  // same per-location domain as their setup (probe-proven), so the state
+  // bound by THIS closure is the only admissible one (review round 3
+  // P1-4). null → D3 offline semantics; never another location's rows.
+  const modelLookup = catalogState?.lookup ?? null
+  // The whole D5/D6 turn decision (review round 3 P1-1) lives in
+  // src/dispatch-depth.ts: frozen sessions replay their EXACT stored
+  // variant string every turn; a pinned-model swap re-resolves with the
+  // FROZEN word (not the current recipe word); fresh resolutions project
+  // per-word projection + settings/body overlay + channel translation.
+  const turn = depthTurnDecision({
+    frozen: sessionDepths.get(sessionID) as DepthFreezeEntry | undefined,
+    pinnedKey,
+    recipeDepth,
+    incomingVariant,
+    incomingIdentity,
+    embeddedVariant: pinSplit.embeddedVariant,
+    projectionFor: (word) => projectVariant(modelLookup?.(pinIdentity?.provider ?? "", pinIdentity?.model ?? ""), word),
+    overlayFor: (word) => {
+      const overlay = variantOverlayOf(modelLookup?.(pinIdentity?.provider ?? "", pinIdentity?.model ?? ""), word)
+      return overlay ? overlayReasoningOf(overlay.settings, overlay.body) : { kind: "absent" as const }
+    },
+    translationFor: (word) => resolvePinnedDepth(word, resolveDepthChannel(pinIdentity?.provider ?? "", pinIdentity?.model ?? "")),
+  })
+  return { turn, agentId, pinIdentity }
+}
+
+// Commit only after successful host resolution reaches context (D5), with
+// the bounded once-per-agent depth finding. Failed resolve candidates must
+// never become cross-turn frozen state.
+function v2CommitDepthTurn(sessionID: string, agentId: string, turn: DepthTurn): void {
+  if (turn.entry === null) sessionDepths.delete(sessionID)
+  else sessionDepths.set(sessionID, turn.entry)
+  if (turn.finding && !depthFindingNotes.has(agentId)) {
+    depthFindingNotes.set(agentId, turn.finding)
+    console.warn(`[forge:depth] agent forge-${agentId}: ${turn.finding}`)
+  }
+}
+
 // The context handler merges the v1 chat.params port (family upsert +
 // frozen depth injection onto event.options) with the v1
 // experimental.chat.system.transform port (family-gated system injections
 // onto event.system) — Decision 3's event topology: capture happens in
 // prompt + execute.before; the context handler reads the map.
-function v2ContextInjection(raw: unknown): void {
+function v2ContextInjection(raw: unknown, catalogState: HostCatalogState | null = null, resolvedDepth?: V2DepthDecision | null): void {
   const o = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
   const sessionID = v2PickStr(o, "sessionID", "sessionId")
   if (!sessionID) return
   const agentName = v2AgentNameOf(o)
   if (agentName) sessionAgents.set(sessionID, agentName)
   // --- depth injection (chat.params port) ---
-  if (agentName && agentName.startsWith("forge-")) {
-    const agentId = agentName.slice("forge-".length)
-    // Runtime model pin (v2-runtime-model-pin): the draft model field is
-    // V1-only (the host's /api/agent encoder 500s on it), so the pin applies
-    // HERE — the context payload carries the resolved model (SessionRequest),
-    // and mutations on this payload demonstrably propagate on 2.3.2 (the
-    // same mechanism as the options/system injections below; the resolve
-    // hook clone-eats mutations, the context hook does not). Resolve fresh
-    // per request (hot-apply); malformed pins skip silently (D3).
-    const pinnedDef: ForgeAgentDef | undefined = resolvePools()?.agents[agentId]?.def
-    if (pinnedDef?.model) {
-      const identity = parseIdentity(pinnedDef.model)
-      if (identity && o.model && typeof o.model === "object") {
-        const before = JSON.stringify(o.model)
-        const m = o.model as { providerID?: unknown; id?: unknown; modelID?: unknown; variant?: unknown }
-        // Variant rewrite rule (fix-runtime-model-pin-variant D1): when the
-        // pinned identity EQUALS the resolved identity, the rewrite is an
-        // invisible no-op — only the spellings are normalized and the
-        // host-resolved #variant (e.g. from a `.md` model string) SURVIVES.
-        // When the pin swaps the model: a variant-word thoughtLevel derives
-        // the new variant; anything else deletes it (a stale variant of a
-        // different model is meaningless). Host contract
-        // (fix-dispatch-model-pin-shape): the runner composes providerID +
-        // "/" + model.id; keep id/modelID bare.
-        const resolvedModel = typeof m.modelID === "string" ? m.modelID : typeof m.id === "string" ? m.id : ""
-        const identityEquals =
-          m.providerID === identity.provider && resolvedModel === identity.model
-        const recipeDepth = typeof pinnedDef.thoughtLevel === "string" ? pinnedDef.thoughtLevel : ""
-        m.providerID = identity.provider
-        m.id = identity.model
-        m.modelID = identity.model
-        if (identityEquals) {
-          // keep m.variant untouched (host-resolved depth survives)
-        } else if (VARIANT_DEPTH_WORDS.includes(recipeDepth)) {
-          m.variant = recipeDepth
-        } else {
-          delete m.variant
-        }
-        if (process.env.FORGE_MODEL_PROBE) {
-          try {
-            appendFileSync(
-              join(probeTmp(), "forge-model-probe.log"),
-              `${new Date().toISOString()} sid=${sessionID} agent=${agentName} rewrite ${before} -> ${JSON.stringify(o.model)}\n`,
-            )
-          } catch {}
-        }
+  if (resolvedDepth !== null && agentName && agentName.startsWith("forge-")) {
+    // Consume the decision that selected this request's actual transport.
+    // A recipe edit after resolution applies to the NEXT request only.
+    const decision = resolvedDepth ?? v2DepthDecisionFor(sessionID, agentName, o, catalogState)
+    const { turn, agentId, pinIdentity } = decision
+    if (pinIdentity && o.model && typeof o.model === "object") {
+      // D4: the pin's embedded `#suffix` is stripped FIRST — id/modelID stay
+      // bare (fix-dispatch-model-pin-shape host contract; a second `#` can
+      // never be re-emitted), and the pinned depth word is authoritative
+      // over the suffix.
+      const before = JSON.stringify(o.model)
+      const m = o.model as { providerID?: unknown; id?: unknown; modelID?: unknown; variant?: unknown }
+      m.providerID = pinIdentity.provider
+      m.id = pinIdentity.model
+      m.modelID = pinIdentity.model
+      // Variant per the turn decision: the frozen EXACT string replays
+      // verbatim (P1-1 — "xHigh" stays "xHigh" every turn); a fresh
+      // resolution stamps the catalog's exact casing, PRESERVES an incoming
+      // case-folding match under unsupported/offline (P1-2), or clears —
+      // a fabricated `#word` FAILS host-side model resolution
+      // (VariantUnavailableError, probe G2). The decision is a tagged union
+      // (review round 4: no string sentinel — "untouched" is a legal host
+      // variant id); tag "keep" = legacy frozen entry, the payload key rides
+      // untouched. On hosts WITH the resolve hook these writes are the
+      // idempotent replay of what the pre-resolution hook already set.
+      if (turn.variant.tag === "set") m.variant = turn.variant.value
+      else if (turn.variant.tag === "clear") delete m.variant
+      if (process.env.FORGE_MODEL_PROBE) {
+        try {
+          appendFileSync(
+            join(probeTmp(), "forge-model-probe.log"),
+            `${new Date().toISOString()} sid=${sessionID} agent=${agentName} rewrite ${before} -> ${JSON.stringify(o.model)}\n`,
+          )
+        } catch {}
       }
     }
-    const frozen = sessionDepths.get(sessionID)
-    if (frozen) {
-      if (frozen.translation) {
-        if (o.options === null || typeof o.options !== "object") o.options = {}
-        applyDepthTranslation(o.options as Record<string, unknown>, frozen.translation)
-      }
-    } else {
-      const def = pinnedDef
-      if (def?.thoughtLevel) {
-        const modelObj = o.model as { modelID?: unknown; id?: unknown; providerID?: unknown } | undefined
-        const providerID = typeof modelObj?.providerID === "string" ? modelObj.providerID : ""
-        const modelID = typeof modelObj?.modelID === "string" ? modelObj.modelID : typeof modelObj?.id === "string" ? modelObj.id : ""
-        const channel = resolveDepthChannel(providerID, modelID)
-        const { translation, findingMessage } = resolvePinnedDepth(def.thoughtLevel, channel)
-        sessionDepths.set(sessionID, { translation })
-        if (translation) {
-          if (o.options === null || typeof o.options !== "object") o.options = {}
-          applyDepthTranslation(o.options as Record<string, unknown>, translation)
-        } else if (findingMessage && !depthFindingNotes.has(agentId)) {
-          depthFindingNotes.set(agentId, findingMessage)
-          console.warn(`[forge:depth] agent forge-${agentId}: ${findingMessage}`)
-        }
+    v2CommitDepthTurn(sessionID, agentId, turn)
+    // Options channel (D6): the AUTHORITATIVE depth transport (probe G1: a
+    // request-level key overrides the variant overlay key-by-key).
+    //   - cleanup-only: the catalog overlay ENCODES the level — a scoped
+    //     cleanup removes competing reasoning keys and NOTHING is stamped;
+    //   - translation: the decision's translation is stamped, with
+    //     applyDepthTranslation's scoped cleanup guarding stale keys;
+    //   - none: the overlay conflict is unconfirmable — inject nothing,
+    //     claim nothing.
+    const active = sessionDepths.get(sessionID)
+    if (active && (turn.stamp !== "none" || (active.modelKey !== undefined && turn.word !== ""))) {
+      if (o.options === null || typeof o.options !== "object") o.options = {}
+      const opts = o.options as Record<string, unknown>
+      if (turn.stamp === "cleanup-only" || turn.stamp === "none") {
+        cleanupConflictingReasoningKeys(opts)
+      } else if (active.translation) {
+        applyDepthTranslation(opts, active.translation)
       }
     }
   }
@@ -4694,6 +4956,62 @@ function v2ContextInjection(raw: unknown): void {
   }
 }
 
+// Pre-resolution depth seam (task 3.2 reopen, real-host native-resolve probe
+// 2026-12-02): the official fc31a485 pipeline builds the assistant record and
+// the provider wire from the model resolved at runner/model.ts:117-128
+// (session/model-request.ts:275,292-321 uses the PRE-context resolved
+// model.model) — mutations on the CONTEXT payload alone never re-resolve the
+// transport. This hook fires BEFORE that resolution and its ref is
+// re-resolved when mutated, so it is where the pinned identity + frozen
+// variant demonstrably reach the wire. PRIMARY kind only (title/generate/
+// compaction must not pre-freeze or pollute the primary decision); options
+// and system stay the context hook's channels (untouched here). Cross-
+// provider pins leave the ref to the host: the official resolve re-routes
+// SAME-PROVIDER only (a different providerID is the host's own
+// ModelUnavailableError), so a cross-provider request records a skip and
+// leaves context depth untouched rather than claiming a fake transport pin.
+// Hosts without this hook retain the context-only compatibility path.
+function v2ModelResolveInjection(raw: unknown, catalogState: HostCatalogState | null = null, pendingDepth?: Map<string, V2PendingDepth>): void {
+  const o = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
+  const sessionID = v2PickStr(o, "sessionID", "sessionId")
+  if (!sessionID) return
+  if (o.kind !== "primary") return
+  // A failed host resolution never reaches context; a subsequent attempt
+  // replaces its candidate rather than treating it as an accepted freeze.
+  pendingDepth?.delete(sessionID)
+  const agentName = v2AgentNameOf(o)
+  if (!agentName || !agentName.startsWith("forge-")) return
+  const m = o.model as { providerID?: unknown; id?: unknown; variant?: unknown } | undefined
+  if (!m || typeof m !== "object") return
+  // Read the recipe once: provider validation and ref construction must use
+  // the SAME decision even if another process atomically saves the recipe.
+  const decision = v2DepthDecisionFor(sessionID, agentName, o, catalogState)
+  const { turn, pinIdentity } = decision
+  if (!pinIdentity || m.providerID !== pinIdentity.provider) {
+    // A resolved-but-unmodified request is not an old-host fallback. Retain
+    // this observation so a mid-request recipe edit cannot pin its context
+    // to a different transport. Cross-provider routing is unsupported here.
+    pendingDepth?.set(sessionID, { decision, providerID: m.providerID, id: m.id, variant: m.variant, skip: pinIdentity !== null })
+    return
+  }
+  if (pinIdentity) {
+    // Same provider only (official runner/model.ts:125-128): rewrite the ref
+    // to the pinned identity and stamp the turn decision's tagged variant
+    // (set = exact frozen/catalog casing, clear = delete, keep = untouched).
+    // The host retains its original ref for the post-hook equality check.
+    // Mutating that shared ref would also change the comparison baseline and
+    // incorrectly reuse the originally selected variant's resolved model.
+    const next = { ...m, id: pinIdentity.model }
+    if (turn.variant.tag === "set") next.variant = turn.variant.value
+    else if (turn.variant.tag === "clear") delete next.variant
+    o.model = next
+  }
+  // Context is reached only after the host has successfully resolved this
+  // candidate. Commit there, not before the host's variant validation.
+  const selected = o.model as { providerID?: unknown; id?: unknown; variant?: unknown }
+  pendingDepth?.set(sessionID, { decision, providerID: selected.providerID, id: selected.id, variant: selected.variant })
+}
+
 // Goal-brief reinjection (experimental.session.compacting port): the goal
 // facts ride along in the compaction context so post-compaction turns keep
 // following the goal (compression-safety carrier).
@@ -4715,8 +5033,11 @@ function v2CompactionInjection(raw: unknown): void {
   )
 }
 
-async function v2RegisterSessionHooks(ctx: V2PluginContext, goalClient: GoalClient | null): Promise<{ disposables: Array<() => unknown>; idleHook: boolean }> {
+async function v2RegisterSessionHooks(ctx: V2PluginContext, goalClient: GoalClient | null, catalogState: HostCatalogState | null = null): Promise<{ disposables: Array<() => unknown>; idleHook: boolean }> {
   const out = { disposables: [] as Array<() => unknown>, idleHook: false }
+  const pendingDepth = new Map<string, V2PendingDepth>()
+  pendingDepthStores.add(pendingDepth)
+  out.disposables.push(() => { pendingDepth.clear(); pendingDepthStores.delete(pendingDepth) })
   if (typeof ctx.session?.hook !== "function") return out
   const register = async (name: string, cb: (raw: unknown) => void): Promise<boolean> => {
     try {
@@ -4746,9 +5067,35 @@ async function v2RegisterSessionHooks(ctx: V2PluginContext, goalClient: GoalClie
       if (agent) sessionAgents.set(sessionID, agent)
     } catch {}
   })
+  // PRE-resolution depth seam (task 3.2): fires before the host resolves the
+  // request's model (official runner/model.ts:117-128) — the only seam whose
+  // model mutations reach the transport; primary kind only, same-provider
+  // refs. Hosts without this hook name keep the context-only path (fail-
+  // open register() below, no fake wire effect).
+  await register("experimental.model.resolve", async (raw: unknown) => {
+    try {
+      v2ModelResolveInjection(raw, catalogState, pendingDepth)
+    } catch {}
+  })
   await register("context", async (raw: unknown) => {
     try {
-      v2ContextInjection(raw)
+      const sid = v2PickStr(raw, "sessionID", "sessionId")
+      const candidate = sid ? pendingDepth.get(sid) : undefined
+      const agent = v2AgentNameOf(raw)
+      let resolved: V2DepthDecision | null | undefined
+      if (candidate) {
+        resolved = null
+        if (agent === `forge-${candidate.decision.agentId}`) {
+          if (sid) pendingDepth.delete(sid)
+          const model = (raw as { model?: { providerID?: unknown; id?: unknown; modelID?: unknown; variant?: unknown } }).model
+          if (!candidate.skip && model && model.providerID === candidate.providerID && (model.id ?? model.modelID) === candidate.id && model.variant === candidate.variant) {
+            resolved = candidate.decision
+          }
+        }
+      }
+      // A later resolver may legitimately choose another model. Never apply
+      // this candidate's options to that transport or re-read the recipe.
+      v2ContextInjection(raw, catalogState, resolved)
     } catch {}
   })
   await register("compaction", async (raw: unknown) => {
@@ -5315,7 +5662,17 @@ function v2SubscribeEvents(ctx: V2PluginContext, goalClient: GoalClient | null, 
 // the v1 __forgeSubagentsTest): live references to the module maps the v2
 // handlers share with the v1 hooks, so tests seed and inspect without a
 // host. NOT part of the plugin API surface.
-export const v2WiringSeam = { modelsDevCatalog: () => modelsDevCatalog, resolveDepthChannel, sessions, sessionAgents, crews, sessionDepths, turnActivity, crewTurnActivity, sessionMovedAnchors, crewNativeChildren, crewNativeCeiling, crewChildDigest, crewNativeWatch, crewNativeRecheckArmed: (sessionID: string) => crewNativeRecheck.has(sessionID), crewNativeRecheckNow: (sessionID: string, client: GoalClient | null) => crewNativeRecheckTick(sessionID, client), resetHostAnchors: () => { hostAnchors.length = 0; v2HostAnchors.clear(); observedRecipeFiles.clear(); poolResolver = null; poolResolution = null } }
+export const v2WiringSeam = { modelsDevCatalog: () => modelsDevCatalog, resolveDepthChannel, sessions, sessionAgents, crews, sessionDepths, turnActivity, crewTurnActivity, sessionMovedAnchors, crewNativeChildren, crewNativeCeiling, crewChildDigest, crewNativeWatch, crewNativeRecheckArmed: (sessionID: string) => crewNativeRecheck.has(sessionID), crewNativeRecheckNow: (sessionID: string, client: GoalClient | null) => crewNativeRecheckTick(sessionID, client),
+  // Review round 3 (P1-4): per-setup catalog state objects replace the
+  // module-global lookup accessors. States are independent — one state's
+  // failed refresh never observes another's rows, and a late stale refresh
+  // is epoch-guarded (see src/model-catalog.ts refreshHostCatalogState).
+  hostCatalog: {
+    createState: (location = "") => createHostCatalogState(location),
+    refresh: (state: HostCatalogState, ctx: V2PluginContext, ms = 2_000) => refreshHostCatalogState(state, ctx?.model?.list ? (ctx.model.list as (o?: unknown) => Promise<unknown>).bind(ctx.model) : null, ms),
+    lookupOf: (state: HostCatalogState) => state.lookup,
+  },
+  resetHostAnchors: () => { hostAnchors.length = 0; v2HostAnchors.clear(); observedRecipeFiles.clear(); poolResolver = null; poolResolution = null; hostCatalogBindings.clear() } }
 
 // ---- v2-single-agent-surface: single-agent-surface primitives (v2Setup
 // only — the v1 config-hook path never uses these) ----
@@ -5354,6 +5711,18 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
   const nodeTest = !!process.env.NODE_TEST_CONTEXT || process.execArgv.some((a) => a === "--test" || a.startsWith("--test-"))
   // Leave headroom for the host's bounded async setup registration window.
   await refreshModelsDevCatalog(noFetch === "1" || (noFetch !== "0" && nodeTest), 2_000)
+  // fix-thought-level-native-variants (D2 + review round 3 P1-4): the HOST
+  // catalog state is PER-SETUP, keyed by THIS registration's observed
+  // location (probe-proven: each location activates its own setup domain).
+  // It is awaited BOUNDED before the sync:"auto" block below — a cold cache
+  // must never drive the auto-sync staleness gate offline while the host
+  // could have answered; a drifted model domain settles the race with an
+  // empty cache (D3 offline semantics) instead of hanging setup. A failed
+  // refresh keeps THIS state's own snapshot; other locations are untouched.
+  const setupLocation = v2SetupLocation(ctx)
+  const catalogBinding: HostCatalogBinding = { state: createHostCatalogState(setupLocation.directory), ctx }
+  if (catalogBinding.state.location !== "") hostCatalogBindings.set(hostCatalogKey(setupLocation.directory, setupLocation.workspaceID), catalogBinding)
+  await refreshHostCatalogBounded(catalogBinding)
 
   // ---- host-axis parity (tasks 3.1/4.x): the belts and injections below
   // share the v1 module state, so seed the workspace registry + launch
@@ -5447,29 +5816,55 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
       for (const family of resolution.families) observedRecipeFiles.add(family.file)
       const overrideDir = globalAgentDirFor({ homeDir, configDir: process.env.OPENCODE_CONFIG_DIR })
       const rosterDirs = { globalPoolFile, globalAgentDir: overrideDir }
-      const allPlans = planRosterSync(resolution, rosterDirs)
+      // THIS setup's own catalog state (review round 3 P1-4) — the auto-sync
+      // pass is a per-location session-start path, so its catalog is the
+      // state registered by THIS location; staleness offline-ness is judged
+      // per identity (P1-6).
+      const autoLookup = catalogBinding.state.lookup
+      const expectedOfflineOf = (matId: string): boolean => {
+        if (autoLookup === null) return true
+        const def = resolution.agents[matId]?.def
+        const base = typeof def?.model === "string" ? splitModelVariant(def.model).base : ""
+        const id = base === "" ? null : parseIdentity(base)
+        return id === null || autoLookup(id.provider, id.model) === undefined
+      }
+      const allPlans = planRosterSync(resolution, { ...rosterDirs, modelLookup: autoLookup ?? undefined })
       for (const family of resolution.families) {
         if (!currentFiles.has(family.file)) continue
-        const verdict = staleCheckForPool(family.file, family.materializedIds, realRosterFs(), (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile }).content, rosterAgentDirFor(family.file, rosterDirs))
+        const verdict = staleCheckForPool(family.file, family.materializedIds, realRosterFs(), (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile, modelLookup: autoLookup ?? undefined }).content, rosterAgentDirFor(family.file, rosterDirs), thoughtLevelOfResolution(resolution), expectedOfflineOf)
         if (!verdict.stale) continue
         if (!stillAuthorized(family.file)) {
           console.warn(`[forge:sync] warn: ${verdict.reason}; call forge_sync to reconcile (no current auto opt-in).`)
           continue
         }
         const plans = allPlans.filter((p) => p.family.file === family.file)
-        const outcome = executeRosterSync(plans, realRosterFs())
+        // Review round 4 (item 6): the executed plan preserves an untouched
+        // artifact's online-cased `#variant` under the swap guard (the
+        // comparison exception alone still wrote the bare offline compile).
+        const preserved = plans.map((p) => preserveOfflineVariantInPlan(p, realRosterFs(), thoughtLevelOfResolution(resolution), expectedOfflineOf))
+        const outcome = executeRosterSync(preserved, realRosterFs())
         console.warn(
           `[forge:sync] warn: sync:"auto" — stale roster regenerated at session start (${verdict.reason}); created ${outcome.created.length}, updated ${outcome.updated.length}, gc'd ${outcome.gced.length}${outcome.errors.length ? `, errors: ${outcome.errors.join("; ")}` : ""}`,
         )
       }
       // Overrides are independently authorized by the global recipe, even when
       // it contributes no fallback workers. Inspect before deciding to write.
-      const overridePlan = planOverrideSync(resolution.overrides ?? {}, { dir: overrideDir, recipeFile: globalPoolFile })
+      // The same per-identity offline swap treatment applies (P1-6): an
+      // online-compiled catalog casing survives an offline recompile check.
+      const overridePlan = planOverrideSync(resolution.overrides ?? {}, { dir: overrideDir, recipeFile: globalPoolFile, modelLookup: autoLookup ?? undefined })
         ?? { kind: "override" as const, dir: overrideDir, files: [] }
-      const overrideFindings = overrideSyncFindings(overridePlan, realRosterFs())
+      const overrideOfflineOf = (id: string): boolean => {
+        if (autoLookup === null) return true
+        const def = resolution.overrides?.[id]
+        const base = typeof def?.model === "string" ? splitModelVariant(def.model).base : ""
+        const oid = base === "" ? null : parseIdentity(base)
+        return oid === null || autoLookup(oid.provider, oid.model) === undefined
+      }
+      const overrideFindings = overrideSyncFindings(overridePlan, realRosterFs(), (id) => resolution.overrides?.[id]?.thoughtLevel, overrideOfflineOf)
       if (overrideFindings.length) {
         if (stillAuthorized(globalPoolFile)) {
-          const outcome = executeRosterSync([overridePlan], realRosterFs())
+          const preservedOverride = preserveOfflineVariantInPlan(overridePlan, realRosterFs(), (id) => resolution.overrides?.[id]?.thoughtLevel, overrideOfflineOf)
+          const outcome = executeRosterSync([preservedOverride], realRosterFs())
           console.warn(`[forge:sync] warn: sync:"auto" — ${overrideFindings.join("; ")}; created ${outcome.created.length}, updated ${outcome.updated.length}, gc'd ${outcome.gced.length}${outcome.errors.length ? `, errors: ${outcome.errors.join("; ")}` : ""}`)
         } else {
           console.warn(`[forge:sync] warn: ${overrideFindings.join("; ")}; call forge_sync to reconcile (no auto opt-in).`)
@@ -5622,7 +6017,25 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
         rosterDirs: () => ({ globalPoolFile: globalPoolPathOf(), globalAgentDir: globalAgentDirFor({ homeDir, configDir: process.env.OPENCODE_CONFIG_DIR }) }),
         rosterFs: realRosterFs,
         epoch: currentConfigRpcEpoch,
+        // R2-v3: the in-flight reconfirm-read admission keys on the STABLE
+        // PHYSICAL host observation domain, NOT the observer closure
+        // identity — this wiring builds a fresh listNativeAgents closure
+        // per registration, and sibling registrations observing the same
+        // physical host agent-list must share ONE in-flight read. One host
+        // process = one physical agent-list registry, so a constant domain
+        // id is stable per process.
+        observationDomain: "opencode-forge/host-agent-list",
         listNativeAgents,
+        // fix-thought-level-native-variants: the RPC sync compiles against
+        // the CURRENT snapshot on BOTH prepare and apply — and REFRESHES it
+        // first through THIS registration's bound ctx (instance-bound,
+        // review round 2): a catalog change between prepare and apply
+        // changes the projection and refuses as stale-preview.
+        modelLookup: () => catalogBinding.state.lookup,
+        refreshModelLookup: async () => {
+          await refreshHostCatalogBounded(catalogBinding)
+          return catalogBinding.state.lookup
+        },
         attachSyncOutcome: (commitId, sync) => store.attachSyncOutcome(commitId, sync),
       }
       const syncHandler = createConfigRpcSyncHandler(syncDeps)
@@ -5853,6 +6266,15 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
             input: v2ToolInputSchema(d.args),
             async execute(args: unknown, toolCtx: unknown) {
               const { context, defaultDirectory } = await v2ToolContext(toolCtx, toolAnchor, toolAssert)
+              // Review round 3 (P1-4): the catalog state binds by the
+              // session's HOST location, queried through THIS registration's
+              // own client (toolCtx carries only a reliable sessionID — the
+              // directory is never assumed). No unique location match → null
+              // and the consumer discloses catalog-unavailable; NEVER
+              // another location's state, and no hostWorktree/cwd fallback.
+              if (name === "forge_sync" && typeof context.sessionID === "string") {
+                context.catalogBinding = await hostCatalogBindingForSession(toolAnchor, context.sessionID)
+              }
               if (name === "crew_close" && typeof context.sessionID === "string") {
                 const sid = context.sessionID
                 context.crewCloseEvidence = async (): Promise<CrewCloseEvidence> => {
@@ -5879,6 +6301,31 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
   const searchDirectory = searchLocation?.directory
   const searchProject = searchLocation?.project?.directory
   const searchWarn = (message: string) => console.warn(`[forge:search] ${message}; native tools retained`)
+  // fix-search-server-blocking D3 constants/helpers (search wiring only).
+  // Independent per-call upper bound; per-spawn engine deadline stays at the
+  // historical 10s. The walk/record caps and the engine deadlines bound the
+  // actual work; this is the whole-search backstop.
+  const SEARCH_TIMEOUT_MS = 120_000
+  // The official v2.4.2 adapter carries the signal as a lazy GETTER (`get
+  // signal(){...}` — reading it engages the host stop listener; probe P2
+  // delivered an actual abort 417ms after POST interrupt). v1 shapes carry
+  // `abort` instead. Read once, reuse the value.
+  const readInvocationSignal = (invocation: unknown): AbortSignal | undefined => {
+    const i = (invocation ?? {}) as { signal?: unknown; abort?: unknown }
+    try {
+      const candidate = i.signal
+      if (candidate && typeof (candidate as AbortSignal).aborted === "boolean") return candidate as AbortSignal
+    } catch { /* a refusing getter is no signal */ }
+    if (i.abort instanceof AbortSignal) return i.abort
+    return undefined
+  }
+  const stoppedSearchResult = (kind: SearchKind, why: "aborted" | "timed_out") => ({
+    output: [] as unknown[],
+    content: why === "aborted"
+      ? "Search aborted: the calling session or turn was canceled, so the search stopped mid-run and returned no results (no partial results are presented as a completed search)."
+      : "Search timed out: the per-call deadline elapsed, so the search stopped mid-run and returned no results (no partial results are presented as a completed search).",
+    metadata: { [kind === "grep" ? "matches" : "count"]: 0, truncated: false, ...(why === "aborted" ? { aborted: true } : { timedOut: true }) },
+  })
   if (typeof searchDirectory === "string" && isAbsolute(searchDirectory) && typeof searchProject === "string" && isAbsolute(searchProject) && searchLocation?.workspaceID === undefined && typeof ctx.permission?.assert === "function" && typeof ctx.tool?.transform === "function") {
     const ask = ctx.permission.assert.bind(ctx.permission)
     try {
@@ -5913,60 +6360,193 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
                   const { follow: _follow, ...nativeInput } = raw
                   return executeNative(nativeInput, invocation)
                 }
-                let rgConfig: { rgPath?: string } | undefined
-                for (const file of [forgeConfigPaths({ projectDir: searchProject }).project, globalPoolPathOf()]) {
-                  try {
-                    const parsed = parseForgeJsonc(readFileSync(file, "utf8"))
-                    const search = parsed.ok ? (parsed.config as { search?: { rgPath?: string } } | undefined)?.search : undefined
-                    if (typeof search?.rgPath === "string") { rgConfig = search; break }
-                  } catch { /* absent recipe */ }
+                // fix-search-server-blocking (D3): the official v2.4.2 adapter
+                // exposes the cancellation surface as a LAZY `signal` GETTER on
+                // the invocation — the first read engages the host's stop
+                // listener (probe P2: keys [sessionID, agent, messageID, id,
+                // progress, signal], descriptor getter; bundle adapter reads
+                // `get signal(){return y(),C}`). Read it exactly ONCE, FIRST
+                // (before any config/PATH work), and keep the value; fall back
+                // to the v1 `abort` property for host shapes that still carry
+                // it (P2: absent on v2.4.2).
+                const external = readInvocationSignal(invocation)
+                let timedOut = false
+                const controller = new AbortController()
+                const onExternalAbort = () => controller.abort()
+                if (external) {
+                  if (external.aborted) controller.abort()
+                  else external.addEventListener("abort", onExternalAbort, { once: true })
                 }
-                const rg = resolveRgBinary(rgConfig)
-                let engine = rg.ok ? "ripgrep" : "builtin-js"
+                const timeoutTimer = setTimeout(() => { timedOut = true; controller.abort() }, SEARCH_TIMEOUT_MS)
+                timeoutTimer.unref?.()
+                const signal = controller.signal
+                // Stop-the-blocker: every engine child this search spawned is
+                // killed on abort/timeout; the walker stops admitting work via
+                // the same signal; the js engine worker is terminated below.
+                const children = new Set<ChildProcess>()
+                const onChild = (child: ChildProcess) => { children.add(child); child.once("close", () => children.delete(child)) }
+                const killChildren = () => { for (const child of children) { try { child.kill() } catch { /* already dead */ } }; children.clear() }
+                const onAbortKill = () => killChildren()
+                signal.addEventListener("abort", onAbortKill)
+                if (signal.aborted) killChildren()
+                const jsEngine = new JsGrepEngine()
+                // rg resolution result — assigned inside the try (below)
+                // before any caller can run; the sentinel keeps the closures
+                // above type-safe if resolution were somehow skipped (they
+                // degrade to the js engine path).
+                const rgRef: { current: RgResolution } = { current: { ok: false, error: "ripgrep (rg) not resolved" } }
+                // Every rg spawn (grep AND glob seams) holds one slot in the
+                // process-wide engine gate for the life of the child, and the
+                // gate wait settles immediately on abort — a queued search
+                // never hangs behind slots held by unrelated searches.
+                const runGatedRg = async (args: readonly string[], bytes: Buffer, stream: { onStdoutData?: (chunk: Buffer, flow: { pause(): void; resume(): void }) => boolean | void; onStdoutEnd?: () => void } = {}) => {
+                  await acquireEngineSlot(signal)
+                  // Lease ownership (review round 5): the release is tied to
+                  // the child's CONFIRMED death — runRg invokes it at close
+                  // (or synchronously when no child was ever spawned). The
+                  // bounded settle NEVER returns a slot for a still-live
+                  // child, and the caller never waits for a lagging close.
+                  // Cancel-before-admission: an abort delivered while queued
+                  // or between admission and spawn means ZERO spawns.
+                  if (signal.aborted) {
+                    releaseEngineSlot()
+                    throw new SearchStopped(timedOut ? "timed_out" : "aborted")
+                  }
+                  return await runRg(rgRef.current.ok ? rgRef.current.binary : "rg", args, bytes, { signal, onChild, releaseOnClose: releaseEngineSlot, ...stream })
+                }
+                // The js engine is ALWAYS the fallback owner (worker-isolated,
+                // src/search-worker.ts); its skip disclosures flow through the
+                // walker's own notice collection — one channel into the result.
+                const runJsEngine = (bytes: Buffer, input: SearchInput, onNotice?: (line: string) => void) =>
+                  jsEngine.run(bytes, input, { signal, onNotice })
+                let rgAbortCleanup: { current: (() => void) | null } = { current: null }
+                try {
+                // rg resolution (config read + PATH scan) is fully async and
+                // raced against abort: a never-resolving environment probe
+                // cannot hold the search past its cancellation.
+                const rgAbort = new Promise<never>((_, reject) => {
+                  const l = () => reject(new SearchStopped(timedOut ? "timed_out" : "aborted"))
+                  if (signal.aborted) l()
+                  else signal.addEventListener("abort", l, { once: true })
+                  rgAbortCleanup.current = () => signal.removeEventListener("abort", l)
+                })
+                const resolveRg = async () => {
+                  let rgConfig: { rgPath?: string } | undefined
+                  for (const file of [forgeConfigPaths({ projectDir: searchProject }).project, globalPoolPathOf()]) {
+                    // Between config reads: an abort stops the resolution fs
+                    // from continuing (review round 4; the in-flight read is
+                    // separately raced against rgAbort by the caller).
+                    if (signal.aborted) throw new SearchStopped(timedOut ? "timed_out" : "aborted")
+                    try {
+                      // Off-loop config read (fs/promises): the search hot path
+                      // never blocks the server on config bytes.
+                      const parsed = parseForgeJsonc(await readFileAsync(file, "utf8"))
+                      const search = parsed.ok ? (parsed.config as { search?: { rgPath?: string } } | undefined)?.search : undefined
+                      if (typeof search?.rgPath === "string") { rgConfig = search; break }
+                    } catch { /* absent recipe */ }
+                  }
+                  return resolveRgBinaryAsync(rgConfig)
+                }
+                rgRef.current = await Promise.race([resolveRg(), rgAbort])
+                let engine = rgRef.current.ok ? "ripgrep" : "builtin-js"
                 const startupFailed = (result: { error?: Error; status: number | null }) => result.error && result.status === null && ["ENOENT", "EACCES", "EPERM", "ENOEXEC"].includes((result.error as NodeJS.ErrnoException).code ?? "")
-                const grep = rg.ok ? ((bytes: Buffer, input: SearchInput): SearchMatch[] => {
-                  if (engine === "builtin-js") return jsGrep(bytes, input)
-                  const args = ["--no-config", "--no-ignore", "--json", ...(input.literal ? ["--fixed-strings"] : []), ...(input.caseSensitive === false ? ["--ignore-case"] : []), "--", input.pattern, "-"]
+                // Host row mapping for rg --json lines (mirrored EXACTLY by
+                // the worker's rgParseLine — parity-pinned in tests). Small
+                // lines parse inline; oversized lines go off-loop.
+                const parseRgLineHost = (line: string): SearchMatch | null => {
+                  let event: { type?: string; data?: { line_number?: number; absolute_offset?: number; lines?: { text?: string; bytes?: string }; submatches?: { match: { text?: string; bytes?: string }; start: number; end: number }[] } }
+                  try { event = JSON.parse(line) } catch { return null }
+                  if (!event || event.type !== "match" || !event.data) return null
+                  const d = event.data
+                  const text = d.lines?.text ?? Buffer.from(d.lines?.bytes ?? "", "base64").toString("utf8")
+                  return { line: d.line_number ?? 0, offset: d.absolute_offset ?? 0, text: text.length > 2000 ? text.slice(0, 2000) + "..." : text, submatches: (d.submatches ?? []).slice(0, 100).map(m => ({ text: m.match.text ?? Buffer.from(m.match.bytes ?? "", "base64").toString("utf8"), start: m.start, end: m.end })) }
+                }
+                const grep = async (bytes: Buffer, input: SearchInput, onNotice?: (line: string) => void): Promise<SearchMatch[]> => {
+                  if (!rgRef.current.ok || engine === "builtin-js") return runJsEngine(bytes, input, onNotice)
+                  // Engine-level row cap: --max-count makes rg STOP after N
+                  // matching lines (rg --help verified) — document order IS
+                  // lexicographic for one file, so the first N rows are the
+                  // best N. Event size is owned by the streaming pipeline
+                  // (src/search-rgstream.ts): a legal dense line's event can
+                  // exceed any fixed buffer (1.4 MB line → ~73 MB event), so
+                  // oversized events are extracted INCREMENTALLY off-loop
+                  // with real backpressure — no cap is raised, no event is
+                  // ever buffered whole, and there is deliberately NO host
+                  // JSON.parse fallback: a worker death mid-stream fails the
+                  // search loudly instead of silently missing a row.
+                  const maxMatches = typeof input.limit === "number" && Number.isSafeInteger(input.limit) ? input.limit : null
+                  const args = ["--no-config", "--no-ignore", "--json", ...(input.literal ? ["--fixed-strings"] : []), ...(input.caseSensitive === false ? ["--ignore-case"] : []), ...(maxMatches !== null ? ["--max-count", String(maxMatches)] : []), "--", input.pattern, "-"]
                   // rg receives bytes only, never a search path: it cannot
                   // open files or follow a link after permission checks.
-                  const result = spawnSync(rg.binary, args, { input: bytes, encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 32 * 1024 * 1024 })
-                  if (startupFailed(result)) { engine = "builtin-js"; return jsGrep(bytes, input) }
-                  if (result.error || (result.status !== 0 && result.status !== 1)) throw new Error(result.error?.message ?? result.stderr ?? "ripgrep failed")
-                  return result.stdout.split(/\r?\n/).filter(Boolean).flatMap(line => {
-                    const event = JSON.parse(line)
-                    if (event.type !== "match") return []
-                    const d = event.data
-                    const text = d.lines.text ?? Buffer.from(d.lines.bytes, "base64").toString("utf8")
-                    return [{ line: d.line_number, offset: d.absolute_offset, text: text.length > 2000 ? text.slice(0, 2000) + "..." : text, submatches: d.submatches.slice(0, 100).map((m: { match: { text?: string; bytes?: string }; start: number; end: number }) => ({ text: m.match.text ?? Buffer.from(m.match.bytes ?? "", "base64").toString("utf8"), start: m.start, end: m.end })) }]
+                  const rgStream = createRgJsonStream({
+                    parseInline: parseRgLineHost,
+                    openStream: () => jsEngine.openRgStream(),
+                    extract: (id, chunk, last, open) => jsEngine.rgFeed(id, chunk, last, open),
+                    cancel: id => jsEngine.rgStreamCancel(id),
                   })
-                }) : undefined
-                const glob = rg.ok ? ((pattern: string, paths: string[]): boolean[] => {
+                  const result = await runGatedRg(args, bytes, { onStdoutData: (chunk, flow) => rgStream.push(chunk, flow), onStdoutEnd: () => rgStream.endStream() })
+                  if (startupFailed(result)) { await rgStream.dispose(); engine = "builtin-js"; return runJsEngine(bytes, input, onNotice) }
+                  if (!result.earlyStop && (result.error || (result.status !== 0 && result.status !== 1))) {
+                    await rgStream.dispose().catch(() => { /* the engine error is the reported one */ })
+                    throw new Error(result.error?.message ?? result.stderr ?? "ripgrep failed")
+                  }
+                  // Worker death mid-extraction rejects here: a query error —
+                  // never a fake-complete result missing a row.
+                  return await rgStream.finish()
+                }
+                const glob = async (pattern: string, paths: string[]): Promise<boolean[]> => {
                   // Match the already listed names as NUL-delimited data, never
                   // give rg a directory or a file path to traverse independently.
                   if (!paths.length) return []
-                  const fallback = () => paths.map(path => matchGlob(pattern, path))
-                  if (engine === "builtin-js") return fallback()
-                  const result = spawnSync(rg.binary, ["--no-config", "--no-ignore", "--null-data", "--line-number", "--no-filename", "--color", "never", "--", strictGlobToRegExp(pattern).source, "-"], { input: paths.join("\0") + "\0", encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 32 * 1024 * 1024 })
-                  if (startupFailed(result)) { engine = "builtin-js"; return fallback() }
+                  // Off-loop matcher only (review round 4): a matcher worker
+                  // failure is a loud query error — there is NO host-regex
+                  // fallback that would re-run the user's pattern on-loop.
+                  const re = globToRegExp(pattern)
+                  const batch = () => jsEngine.matchBatch(paths.map(p => ({ src: re.source, flags: re.flags, subject: p })))
+                  if (!rgRef.current.ok || engine === "builtin-js") return await batch()
+                  const result = await runGatedRg(["--no-config", "--no-ignore", "--null-data", "--line-number", "--no-filename", "--color", "never", "--", strictGlobToRegExp(pattern).source, "-"], Buffer.from(paths.join("\0") + "\0", "utf8"))
+                  if (startupFailed(result)) {
+                    engine = "builtin-js"
+                    return await batch()
+                  }
                   if (result.error || (result.status !== 0 && result.status !== 1)) throw new Error(result.error?.message ?? result.stderr ?? "ripgrep failed")
                   const matched = new Set(result.stdout.split("\0").map(line => Number(line.slice(0, line.indexOf(":")))))
                   return paths.map((_, i) => matched.has(i + 1))
-                }) : undefined
-                return authorizedSearch(kind, raw, invocation, searchDirectory, searchProject, { realpath: realpathSync, stat: lstatSync, list: readdirSync, read: path => {
-                  const fd = openSync(path, "r")
-                  try {
-                    const before = fstatSync(fd)
-                    if (!before.isFile() || before.size > MAX_FILE_BYTES || realpathSync(path) !== path) return Buffer.alloc(MAX_FILE_BYTES + 1)
-                    const bytes = Buffer.allocUnsafe(MAX_FILE_BYTES + 1)
-                    const n = readSync(fd, bytes, 0, bytes.length, 0)
-                    const after = fstatSync(fd)
-                    if (before.ino !== after.ino || before.dev !== after.dev || realpathSync(path) !== path) throw new Error("Search target changed")
-                    return bytes.subarray(0, n)
-                  } finally { closeSync(fd) }
-                }, assert: ask, grep, glob, engine: () => engine,
+                }
+                return await authorizedSearch(kind, raw, invocation, searchDirectory, searchProject, { realpath: realpathAsync, stat: lstatAsync, list: readdirAsync, read: path => readBounded({ open: openAsync, realpath: realpathAsync }, path, MAX_FILE_BYTES), assert: ask, grep, glob, engine: () => engine,
+                  signal,
+                  matcher: { matchBatch: tests => jsEngine.matchBatch(tests) },
                   globalIgnore: { home: (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME) ?? "", xdg: process.env.XDG_CONFIG_HOME },
-                  delegateNative: () => { searchWarn("global ignore authorization or environment unavailable"); const { follow: _follow, ...nativeInput } = raw; return executeNative(nativeInput, invocation) }
+                  delegateNative: async (delegateSignal?: AbortSignal) => {
+                    searchWarn("global ignore authorization or environment unavailable")
+                    const { follow: _follow, ...nativeInput } = raw
+                    // The native path must be cancellable by the COMBINED
+                    // search signal (external abort + per-call timeout),
+                    // never the raw invocation signal alone (review round 4).
+                    const combined = delegateSignal ?? signal
+                    const invocationView = { ...(invocation as unknown as Record<string, unknown>), signal: combined }
+                    const out = await executeNative(nativeInput, invocationView)
+                    // A native delegate that returns after abort/timeout is a
+                    // stopped search, never a completed result.
+                    if (signal.aborted) throw new SearchStopped(timedOut ? "timed_out" : "aborted")
+                    return out
+                  }
                 })
+                } catch (error) {
+                  // Cancellation/timeout settle VISIBLY — never as a completed
+                  // successful search, never partial results as success.
+                  if (signal.aborted || error instanceof SearchStopped) {
+                    return stoppedSearchResult(kind, timedOut ? "timed_out" : "aborted")
+                  }
+                  throw error
+                } finally {
+                  rgAbortCleanup.current?.()
+                  clearTimeout(timeoutTimer)
+                  signal.removeEventListener("abort", onAbortKill)
+                  if (external) external.removeEventListener("abort", onExternalAbort)
+                  killChildren()
+                  jsEngine.terminate()
+                }
               }
             })
           } catch (error) { searchWarn(`${kind} update rejected: ${String(error)}`) }
@@ -6009,7 +6589,7 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
   // goal continuation + job-wake delivery; SSE fallback below) —
   // Decision 3's event topology, fail-open on drift, registrations
   // collected for the setup cleanup.
-  const sessionHooks = await v2RegisterSessionHooks(ctx, goalClient)
+  const sessionHooks = await v2RegisterSessionHooks(ctx, goalClient, catalogBinding.state)
 
   // ---- command domain (task 4.3): /plan /goal /crew, create-only,
   // templates byte-identical to the v1 constants.
@@ -6026,7 +6606,11 @@ export async function v2Setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise
   // host runs on plugin unload (2.4.0 registers the function `setup`
   // resolves to). It tears down THIS instance only
   // (tests/v2-setup-cleanup.test.mjs pins it).
-  const disposables = [...sessionHooks.disposables, ...(v2AbortEvents ? [v2AbortEvents] : []), ...(disposeConfigRpc ? [disposeConfigRpc] : [])]
+  const releaseCatalogBinding = () => {
+    const key = hostCatalogKey(setupLocation.directory, setupLocation.workspaceID)
+    if (hostCatalogBindings.get(key) === catalogBinding) hostCatalogBindings.delete(key)
+  }
+  const disposables = [releaseCatalogBinding, ...sessionHooks.disposables, ...(v2AbortEvents ? [v2AbortEvents] : []), ...(disposeConfigRpc ? [disposeConfigRpc] : [])]
   return disposables.length > 0
     ? async () => {
         if (goalClient) disposeGoalClient(goalClient)

@@ -142,7 +142,11 @@ export function createV2MockContext(opts = {}) {
       },
       // W6a field reality: flat {sessionID, text} prompt in (blocking, no
       // promptAsync/status on the promise layer).
-      get: async (opts) => state.sessionRecords.get(opts?.path?.id ?? opts?.sessionID),
+      // STRICTLY flat {sessionID} (W6a field reality): the plugin's
+      // v2AnchorClient adapts the v1 {path:{id}} shape BEFORE calling — a
+      // raw {path:{id}} probe must MISS here so production seams catch an
+      // unadapted session walk (review round 4, item 1).
+      get: async (opts) => state.sessionRecords.get(opts?.sessionID),
       // fix-v2-crew-surface-drift D2 (sandbox-probed on opencode 2.3.2,
       // 2026-11-21): the promise-layer session domain DOES expose create —
       // FLAT single-object param ({parentID?, title?, ...extras}), BARE
@@ -267,6 +271,11 @@ export function createV2MockContext(opts = {}) {
     }
     ctx[domain] = domains[domain]
   }
+
+  // Review round 3/4 seam inputs: the host Location.Info identity (per-setup
+  // catalog binding key) and an optional model domain (catalog snapshot).
+  if (opts.location !== undefined) ctx.location = opts.location
+  if (opts.model !== undefined) ctx.model = opts.model
 
   return { ctx, state }
 }

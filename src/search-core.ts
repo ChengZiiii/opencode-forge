@@ -15,6 +15,7 @@ import { join as winJoin } from "node:path"
 import { join as posixJoin } from "node:path/posix"
 import { relative, isAbsolute } from "node:path"
 import { existsSync as fsExistsSync } from "node:fs"
+import { access as fsAccess } from "node:fs/promises"
 
 // ---------------------------------------------------------------------------
 // D1 — argv builder
@@ -325,6 +326,41 @@ export function resolveRgBinary(config?: { rgPath?: string }, seams?: RgResolveS
     if (dir.length === 0) continue
     const candidate = join(dir, exe)
     if (exists(candidate)) return { ok: true, binary: candidate, source: "path" }
+  }
+  return {
+    ok: false,
+    error: `ripgrep (rg) not found — ${RG_MISSING_REMEDIES}`,
+  }
+}
+
+/**
+ * Async twin of resolveRgBinary (review round 3, probe 4): the PATH scan and
+ * config-path existence checks must never run sync fs calls on the server
+ * loop before the signal/deadline machinery is armed. Identical resolution
+ * order and fail-soft result; the injected existsSync seam (when provided)
+ * keeps the exact sync semantics wrapped in a promise, the default checks
+ * existence via fs/promises access.
+ */
+export async function resolveRgBinaryAsync(config?: { rgPath?: string }, seams?: RgResolveSeams): Promise<RgResolution> {
+  const platform = seams?.platform ?? process.platform
+  const sep = seams?.pathSep ?? (platform === "win32" ? ";" : ":")
+  const existsSyncSeam = seams?.existsSync
+  const exists = existsSyncSeam
+    ? (p: string): Promise<boolean> => Promise.resolve(existsSyncSeam(p) === true)
+    : async (p: string): Promise<boolean> => {
+      try { await fsAccess(p); return true } catch { return false }
+    }
+  const pathEnv = seams?.pathEnv ?? (process.env.PATH ?? "")
+
+  if (typeof config?.rgPath === "string" && config.rgPath.length > 0 && await exists(config.rgPath)) {
+    return { ok: true, binary: config.rgPath, source: "config" }
+  }
+  const exe = platform === "win32" ? "rg.exe" : "rg"
+  const join = platform === "win32" ? winJoin : posixJoin
+  for (const dir of pathEnv.split(sep)) {
+    if (dir.length === 0) continue
+    const candidate = join(dir, exe)
+    if (await exists(candidate)) return { ok: true, binary: candidate, source: "path" }
   }
   return {
     ok: false,

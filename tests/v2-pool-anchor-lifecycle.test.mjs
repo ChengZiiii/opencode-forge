@@ -19,6 +19,11 @@ test.after(() => rmSync(root, { recursive: true, force: true }))
 const home = process.env.FORGE_TEST_FORGE_HOME
 const globalFile = join(home, ".config", "opencode", "forge.json")
 const fold = (p) => p?.replaceAll("\\", "/").toLowerCase()
+// review round 4 (W6a field reality): anchors are handed to the resolvers the
+// way production does — through the flat-{sessionID} adapter; a raw host
+// session domain would silently miss every record (the walk speaks
+// {path:{id}}).
+const anchorOf = (ctx) => surface.v2AnchorClient(ctx)
 const ids = (r) => Object.keys(r.agents).sort()
 const pathOf = (ws) => join(ws, ".opencode", "forge.json")
 const recipe = (pool, shared) => JSON.stringify({ pool, shared, agents: { coder: {} } })
@@ -338,7 +343,7 @@ test("v2 ledger: deleted pool falls back to global without stale rebind disclosu
   const warn = t.mock.method(console, "warn", () => {})
   const before = mock.state.toolHooks.find(h => h.name === "execute.before").cb
   await before({ tool: "subagent", sessionID: sid, agent: "forge", input: { agent: "forge-global-universal" } })
-  assert.equal(await surface.resolveSessionAnchorForPools(mock.ctx, sid), bare)
+  assert.equal(await surface.resolveSessionAnchorForPools(anchorOf(mock.ctx), sid), bare)
   assert.ok(!warn.mock.calls.some(c => c.arguments.join(" ").includes("re-bound from the persisted session-anchor ledger")))
 })
 
@@ -407,9 +412,9 @@ test("v2 pool anchors: per-location records, persisted rebind and move precedenc
   const sidA = randomUUID(), sidB = randomUUID()
   A.state.sessionRecords.set(sidA, { location: { directory: a } })
   B.state.sessionRecords.set(sidB, { location: { directory: b } })
-  const resolve = (mock, sid) => surface.resolveSessionAnchorForPools(mock.ctx, sid)
-  assert.equal((await surface.stateForCheck(sidA, A.ctx)).worktree, a)
-  assert.equal((await surface.stateForCheck(sidB, B.ctx)).worktree, b)
+  const resolve = (mock, sid) => surface.resolveSessionAnchorForPools(anchorOf(mock.ctx), sid)
+  assert.equal((await surface.stateForCheck(sidA, anchorOf(A.ctx))).worktree, a)
+  assert.equal((await surface.stateForCheck(sidB, anchorOf(B.ctx))).worktree, b)
   assert.equal(await resolve(A, sidA), a)
   assert.equal(await resolve(B, sidB), b)
   // A resumed record points to a pool-less launch; ledger rebind is exact.
@@ -461,7 +466,7 @@ test("v2 ledger: last pooled binding wins and FIFO compaction preserves newest d
   const bind = async (mock, sid, directory) => {
     mock.state.sessionRecords.set(sid, { location: { directory } })
     v2WiringSeam.sessions.delete(sid)
-    assert.equal((await surface.stateForCheck(sid, mock.ctx)).worktree, directory)
+    assert.equal((await surface.stateForCheck(sid, anchorOf(mock.ctx))).worktree, directory)
   }
   const entries = () => readFileSync(surface.sessionAnchorLedgerPath(), "utf8").trim().split("\n").map(JSON.parse)
   const mover = randomUUID()
@@ -471,7 +476,7 @@ test("v2 ledger: last pooled binding wins and FIFO compaction preserves newest d
   assert.deepEqual(entries().filter(e => e.sessionID === mover).map(e => e.worktree), [a, b])
   v2WiringSeam.sessions.delete(mover)
   B.state.sessionRecords.set(mover, { location: { directory: bare } })
-  assert.equal(await surface.resolveSessionAnchorForPools(B.ctx, mover), b)
+  assert.equal(await surface.resolveSessionAnchorForPools(anchorOf(B.ctx), mover), b)
   const prefix = randomUUID()
   for (let i = 0; i < 220; i++) await bind(A, `${prefix}-${i}`, a)
   const compacted = entries()
@@ -512,13 +517,13 @@ test("v2 ledger: unreadable/unwritable ledger does not break live resolution or 
   assert.equal(surface.sessionAnchorLedgerText(), null)
   const sid = randomUUID()
   B.state.sessionRecords.set(sid, { location: { directory: bare } })
-  assert.equal(await surface.resolveSessionAnchorForPools(B.ctx, sid), bare)
-  assert.equal(await surface.resolveSessionAnchorForPools(B.ctx, sid), bare)
+  assert.equal(await surface.resolveSessionAnchorForPools(anchorOf(B.ctx), sid), bare)
+  assert.equal(await surface.resolveSessionAnchorForPools(anchorOf(B.ctx), sid), bare)
   const before = B.state.toolHooks.find(h => h.name === "execute.before").cb
   await assert.rejects(() => before({ tool: "task", sessionID: sid, agent: "forge", messageID: "m", id: randomUUID(), input: { subagent_type: "forge-io-a-coder" } }), /not dispatchable from this session/)
   A.state.sessionRecords.set(sid, { location: { directory: a } })
-  assert.equal((await surface.stateForCheck(sid, A.ctx)).worktree, a)
-  assert.equal(await surface.resolveSessionAnchorForPools(A.ctx, sid), a)
+  assert.equal((await surface.stateForCheck(sid, anchorOf(A.ctx))).worktree, a)
+  assert.equal(await surface.resolveSessionAnchorForPools(anchorOf(A.ctx), sid), a)
   const warnings = warn.mock.calls.map(c => c.arguments.join(" ")).filter(s => s.includes("session-anchor ledger"))
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /fail-soft/)

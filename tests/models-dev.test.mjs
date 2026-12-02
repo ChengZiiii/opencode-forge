@@ -187,9 +187,17 @@ test("v2 setup loads a snapshot into its isolated cache", async (t) => {
   assert.deepEqual(channel(), { kind: "toggle" })
   // Preserve provider-family selection even when the setup loader has no
   // snapshot. The surviving depth consumer must not depend on v1 setup.
-  assert.deepEqual(v2WiringSeam.resolveDepthChannel("openai", "fixture"), { kind: "effort", ladder: null })
-  assert.deepEqual(v2WiringSeam.resolveDepthChannel("anthropic", "claude-opus-4-7"), { kind: "adaptive-effort" })
-  assert.deepEqual(v2WiringSeam.resolveDepthChannel("anthropic", "claude-sonnet-4-6"), { kind: "budget" })
+  // fix-thought-level-native-variants (D1b docs gating): the two G4b
+  // doc-verified families carry their docs domain; unknown providers stay
+  // docs-less (unverified disable territory). CAUTION (review round 3):
+  // the "openai"/"anthropic" literals here are FAMILY GATES only — they
+  // never certify that a specific model accepts the disable value (older
+  // o-series, shared-route relays); per-model acceptance stays UNVERIFIED
+  // and is disclosed at dispatch time (resolvePinnedDepth finding), and
+  // this fixture's provider ids are gating inputs, not legality proof.
+  assert.deepEqual(v2WiringSeam.resolveDepthChannel("openai", "fixture"), { kind: "effort", ladder: null, docs: "openai" })
+  assert.deepEqual(v2WiringSeam.resolveDepthChannel("anthropic", "claude-opus-4-7"), { kind: "adaptive-effort", docs: "anthropic" })
+  assert.deepEqual(v2WiringSeam.resolveDepthChannel("anthropic", "claude-sonnet-4-6"), { kind: "budget", docs: "anthropic" })
   assert.deepEqual(v2WiringSeam.resolveDepthChannel("fixture-provider", "fixture"), { kind: "effort", ladder: null })
 
   // Explicit test opt-out clears shared state to null without fetching.
@@ -204,4 +212,32 @@ test("v2 setup loads a snapshot into its isolated cache", async (t) => {
   delete process.env.FORGE_TEST_NO_DISPATCH_FETCH
   await v2Setup({}, deps)
   assert.equal(fetch.mock.callCount(), 4, "ordinary node:test setups stay offline")
+})
+
+// ---------------------------------------------------------------------------
+// Review round 3 (P1-4): per-setup catalog states — no module-global
+// last-writer-wins; a failed/timed-out refresh keeps ITS OWN snapshot and a
+// late stale overwrite is epoch-guarded.
+// ---------------------------------------------------------------------------
+
+test("R3-P1-4 host catalog states are per-setup objects: A's successful refresh never leaks into B's failed one", async () => {
+  const { v2WiringSeam } = await import("../plugin.ts")
+  const seam = v2WiringSeam.hostCatalog
+  const a = seam.createState()
+  const b = seam.createState()
+  const okCtx = { model: { list: async () => [{ providerID: "p", modelID: "m", variants: [{ id: "High" }] }] } }
+  const deadCtx = { model: { list: async () => { throw new Error("location B is offline") } } }
+  await seam.refresh(a, okCtx, 1_000)
+  await seam.refresh(b, deadCtx, 1_000)
+  assert.equal(seam.lookupOf(a)?.("p", "m")?.modelID, "m", "A's snapshot holds A's rows")
+  assert.equal(seam.lookupOf(b), null, "B's failure keeps B's OWN empty snapshot — never A's value")
+  // Epoch guard: a LATE resolution of an older refresh must not overwrite a
+  // newer snapshot taken in between.
+  let releaseLate
+  const lateCtx = { model: { list: () => new Promise((resolve) => { releaseLate = resolve }) } }
+  const late = seam.refresh(a, lateCtx, 5_000)
+  await seam.refresh(a, okCtx, 1_000)
+  releaseLate([{ providerID: "q", modelID: "stale-rows" }])
+  await late
+  assert.equal(seam.lookupOf(a)?.("q", "stale-rows"), undefined, "the superseded refresh must not overwrite the newer snapshot")
 })

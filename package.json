@@ -1,6 +1,6 @@
 {
   "name": "@sorenllm/opencode-forge",
-  "version": "0.36.4",
+  "version": "0.36.5",
   "description": "General-purpose Forge agent for OpenCode with file-backed Plan and Goal harnesses, a Crew workflow with evidence-checked reports, and configurable native worker agents with model and reasoning-depth pins or inherited models.",
   "type": "module",
   "main": "./dist/index.js",

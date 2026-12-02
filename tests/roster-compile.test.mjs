@@ -15,8 +15,10 @@ import {
   GENERATED_MARKER,
   agentDirFor,
   compileRosterEntry,
+  compileResolvedRosterEntry,
   executeRosterSync,
   modelStringFor,
+  planOverrideSync,
   planRosterSync,
   staleCheckForPool,
   toolsFaceFor,
@@ -95,7 +97,7 @@ test("vocab mirror: NATIVE_TOOL_VOCAB is locked to the probe evidence (host 2.3.
   assert.deepEqual([...NATIVE_TOOL_VOCAB.mutatingFamily], [...MUTATING_TOOLS])
 })
 
-test("depth split: exactly low/medium/high compile into the variant channel", () => {
+test("depth split: the legacy OFFLINE set is exactly low/medium/high (the 3-word capability gate is retired — catalog projection decides online)", () => {
   assert.deepEqual([...VARIANT_DEPTH_WORDS], ["low", "medium", "high"])
 })
 
@@ -366,4 +368,195 @@ test("agentDirFor: workspace pools and the global layer both target their siblin
   assert.equal(agentDirFor("C:/Ws/.opencode/forge.json"), "C:/Ws/.opencode/agent")
   assert.equal(agentDirFor("C:/home/.config/opencode/forge.json"), "C:/home/.config/opencode/agent")
   assert.equal(agentDirFor("C:\\Ws\\.opencode\\forge.json"), "C:\\Ws\\.opencode\\agent")
+})
+
+// ---------------------------------------------------------------------------
+// fix-thought-level-native-variants (D1/D3/D4): catalog-projection compile —
+// the host-observed snapshot decides the exact variant, unverified words
+// never fabricate a `#variant`, and the offline legacy set keeps its path.
+// ---------------------------------------------------------------------------
+
+import { catalogLookup, normalizeCatalog } from "../src/model-catalog.ts"
+
+const CATALOG = catalogLookup(
+  normalizeCatalog([
+    { providerID: "zai", modelID: "glm", variants: [{ id: "Low" }, { id: "XHigh" }, { id: "none" }] },
+    { providerID: "openai", modelID: "bare", variants: [] },
+  ]).models,
+)
+
+test("compile D1: an OBSERVED word projects the catalog's exact casing (settings overlay authoritative, never the name spelling)", () => {
+  const findings = []
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "low" }, { modelLookup: CATALOG, findings }), "zai/glm#Low")
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "xhigh" }, { modelLookup: CATALOG, findings }), "zai/glm#XHigh")
+  // A variant merely NAMED none is projected as-is — semantics are the
+  // catalog settings overlay's business, not the name's.
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "none" }, { modelLookup: CATALOG, findings }), "zai/glm#none")
+  assert.equal(findings.length, 0, "observed projections are silent")
+})
+
+test("compile D1: an UNOBSERVED word compiles bare with a bounded finding — no fabricated #variant", () => {
+  const findings = []
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "max" }, { modelLookup: CATALOG, findings }), "zai/glm")
+  assert.equal(findings.length, 1)
+  assert.match(findings[0], /not among the observed variants/)
+  assert.match(findings[0], /"max"/)
+  assert.equal(modelStringFor({ model: "openai/bare", thoughtLevel: "low" }, { modelLookup: CATALOG }), "openai/bare", "zero variant metadata is unverified for EVERY word, incl. legacy ones")
+})
+
+test("compile D4: an embedded #suffix is stripped; the pinned depth word is authoritative and warns on divergence", () => {
+  const findings = []
+  assert.equal(modelStringFor({ model: "zai/glm#high", thoughtLevel: "xhigh" }, { modelLookup: CATALOG, findings }), "zai/glm#XHigh", "never re-emits model#a#b")
+  assert.ok(findings.some((f) => /#high/.test(f) && /authoritative/.test(f)), "the ignored suffix is disclosed")
+  const findings2 = []
+  assert.equal(modelStringFor({ model: "zai/glm#Low", thoughtLevel: "low" }, { modelLookup: CATALOG, findings2 }), "zai/glm#Low")
+  assert.equal(findings2.length, 0, "an agreeing suffix is a silent re-projection")
+})
+
+test("compile D3 offline: without a snapshot the legacy set compiles into the string, other words ride bare (disclosed)", () => {
+  const findings = []
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "low" }, { modelLookup: null, findings }), "zai/glm#low")
+  assert.equal(findings.length, 0, "the offline legacy path stays silent — it is the documented compatibility contract")
+  assert.equal(modelStringFor({ model: "zai/glm", thoughtLevel: "xhigh" }, { modelLookup: null, findings }), "zai/glm")
+  assert.ok(findings.some((f) => /catalog unavailable/.test(f)), "the non-legacy word discloses WHY it stayed bare")
+})
+
+test("staleness D3: an ONLINE-compiled artifact keeps its catalog-cased #variant when the sync later runs offline (thoughtLevelOf oracle)", () => {
+  const fs = fakeFs()
+  const pool = "C:/WsA/.opencode/forge.json"
+  seedPool(fs, pool, { pool: "alpha", agents: { research: { model: "zai/glm", thoughtLevel: "low", prompt: "Research role." } } })
+  const resolution = resolveOver(fs, ["C:/WsA"])
+  const dir = agentDirFor(pool)
+  fs.mkdir("C:/WsA/.opencode/agent")
+  // The artifact was compiled while ONLINE (catalog projects "low" -> "Low"):
+  const onlineContent = compileResolvedRosterEntry(resolution, "alpha-research", { globalPoolFile: GLOBAL, modelLookup: CATALOG }).content
+  assert.ok(onlineContent.includes('model: "zai/glm#Low"'), "precondition: the online compile carries the catalog casing")
+  fs.writeFile("C:/WsA/.opencode/agent/forge-alpha-research.md", onlineContent)
+  // The staleness gate now runs OFFLINE (no snapshot): the legacy recompile
+  // yields lowercase #low. The case-fold-equal variant must be PRESERVED —
+  // the host variant match is case-sensitive, so rewriting Low->low would
+  // break model resolution the moment the catalog returns.
+  const verdict = staleCheckForPool(
+    pool,
+    ["alpha-research"],
+    fs,
+    (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile: GLOBAL, modelLookup: null }).content,
+    dir,
+    (matId) => resolution.agents[matId]?.def.thoughtLevel,
+    true,
+  )
+  assert.equal(verdict.stale, false, `online-compiled "#Low" matches the recipe's thoughtLevel "low" — model-line swap keeps it current (${verdict.reason})`)
+  // An ONLINE recompile (catalog back) projects the exact casing itself —
+  // the pristine artifact matches byte-exactly with no swap permitted.
+  const onlineVerdict = staleCheckForPool(
+    pool,
+    ["alpha-research"],
+    fs,
+    (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile: GLOBAL, modelLookup: CATALOG }).content,
+    dir,
+    (matId) => resolution.agents[matId]?.def.thoughtLevel,
+  )
+  assert.equal(onlineVerdict.stale, false, "the online recompile reproduces #Low byte-exactly")
+  // The swap never masks a REAL drift: change the prompt behind the artifact
+  // and the same offline gate must refuse.
+  fs.writeFile("C:/WsA/.opencode/agent/forge-alpha-research.md", onlineContent.replace("Research role.", "CHANGED role"))
+  const drift = staleCheckForPool(
+    pool,
+    ["alpha-research"],
+    fs,
+    (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile: GLOBAL, modelLookup: null }).content,
+    dir,
+    (matId) => resolution.agents[matId]?.def.thoughtLevel,
+    true,
+  )
+  assert.equal(drift.stale, true, "the model-line swap compares COMPLETE bytes — prompt drift still refuses")
+})
+
+test("staleness D3: an online #variant that DISAGREES with the recipe's thoughtLevel stays stale", () => {
+  const fs = fakeFs()
+  const pool = "C:/WsA/.opencode/forge.json"
+  seedPool(fs, pool, { pool: "alpha", agents: { research: { model: "zai/glm", thoughtLevel: "xhigh", prompt: "Research role." } } })
+  const resolution = resolveOver(fs, ["C:/WsA"])
+  const dir = agentDirFor(pool)
+  fs.mkdir("C:/WsA/.opencode/agent")
+  // A generated artifact (marker present) whose model line carries #low —
+  // e.g. compiled from an older recipe revision that pinned "low".
+  const staleContent = compileResolvedRosterEntry(resolution, "alpha-research", { globalPoolFile: GLOBAL, modelLookup: null }).content.replace('model: "zai/glm"', 'model: "zai/glm#low"')
+  assert.ok(staleContent.includes('model: "zai/glm#low"'), "precondition: the artifact model line carries #low")
+  fs.writeFile("C:/WsA/.opencode/agent/forge-alpha-research.md", staleContent)
+  const verdict = staleCheckForPool(
+    pool,
+    ["alpha-research"],
+    fs,
+    (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile: GLOBAL, modelLookup: null }).content,
+    dir,
+    (matId) => resolution.agents[matId]?.def.thoughtLevel,
+    true,
+  )
+  assert.equal(verdict.stale, true, "a #low artifact under an xhigh recipe is a real divergence — the swap guard (word/variant case-fold) must not mask it")
+})
+
+// ---------------------------------------------------------------------------
+// Review round 3: failing-test-first batch.
+// ---------------------------------------------------------------------------
+
+import { overrideSyncFindings, preserveOfflineVariantInPlan } from "../src/roster-compile.ts"
+
+test("R3-P1-6 staleness offline-ness is judged PER IDENTITY (missing from a non-null lookup counts offline)", () => {
+  const fs = fakeFs()
+  const pool = "C:/WsA/.opencode/forge.json"
+  seedPool(fs, pool, { pool: "alpha", agents: { research: { model: "zai/glm", thoughtLevel: "low", prompt: "Research role." } } })
+  const resolution = resolveOver(fs, ["C:/WsA"])
+  const dir = agentDirFor(pool)
+  fs.mkdir("C:/WsA/.opencode/agent")
+  const onlineContent = compileResolvedRosterEntry(resolution, "alpha-research", { globalPoolFile: GLOBAL, modelLookup: CATALOG }).content
+  fs.writeFile("C:/WsA/.opencode/agent/forge-alpha-research.md", onlineContent)
+  // A non-null lookup that simply DOESN'T KNOW this identity compiles the
+  // same offline way — the per-matId flag says so and the casing swap applies.
+  const lookupMissingThisModel = catalogLookup(normalizeCatalog([{ providerID: "other", modelID: "unrelated" }]).models)
+  const oracle = (matId) => compileResolvedRosterEntry(resolution, matId, { globalPoolFile: GLOBAL, modelLookup: lookupMissingThisModel }).content
+  const stale = staleCheckForPool(pool, ["alpha-research"], fs, oracle, dir, (matId) => resolution.agents[matId]?.def.thoughtLevel, (matId) => lookupMissingThisModel("zai", "glm") === undefined)
+  assert.equal(stale.stale, false, `identity-missing lookup = offline compile for this entry; the online casing survives (${stale.reason})`)
+})
+
+test("R3-P1-6 override artifacts get the same model-line swap treatment offline (auto-sync must not strip the online casing)", () => {
+  const fs = fakeFs()
+  const dir = "C:/home/.config/opencode/agent"
+  const onlineLookup = catalogLookup(normalizeCatalog([{ providerID: "zai", modelID: "glm", variants: [{ id: "Low" }] }]).models)
+  const findings = []
+  const plan = planOverrideSync({ general: { model: "zai/glm", thoughtLevel: "low", prompt: "Override role." } }, { dir, recipeFile: GLOBAL, modelLookup: onlineLookup, findings })
+  const general = plan.files.find((f) => f.fileName === "general.md")
+  fs.mkdir(dir)
+  fs.writeFile(`${dir}/general.md`, general.content)
+  // The NEXT compile runs offline (legacy lowercase #low) — the online #Low
+  // artifact must survive via the model-line swap, not be flagged stale.
+  const offlinePlan = planOverrideSync({ general: { model: "zai/glm", thoughtLevel: "low", prompt: "Override role." } }, { dir, recipeFile: GLOBAL, modelLookup: null })
+  const offlineFindings = overrideSyncFindings(offlinePlan, fs, (id) => "low", () => true)
+  assert.deepEqual(offlineFindings, [], `the online-cased override artifact survives an offline check (${offlineFindings.join("; ")})`)
+})
+
+test("R4-6 preserveOfflineVariantInPlan keeps an online-cased override artifact offline (real prompt drift still lands)", () => {
+  const dir = "C:/home/.config/opencode/agent"
+  const onlineLookup = catalogLookup(normalizeCatalog([{ providerID: "zai", modelID: "glm", variants: [{ id: "Low" }] }]).models)
+  const plan = planOverrideSync({ general: { model: "zai/glm", thoughtLevel: "low", prompt: "Override role." } }, { dir, recipeFile: GLOBAL, modelLookup: onlineLookup })
+  const fs2 = fakeFs()
+  fs2.mkdir(dir)
+  fs2.writeFile(`${dir}/general.md`, plan.files[0].content)
+  // NEXT compile runs offline: the artifact's `#Low` must survive the write.
+  const offlinePlan = planOverrideSync({ general: { model: "zai/glm", thoughtLevel: "low", prompt: "Override role." } }, { dir, recipeFile: GLOBAL, modelLookup: null })
+  const preserved = preserveOfflineVariantInPlan(offlinePlan, fs2, (id) => "low", () => true)
+  assert.equal(preserved.files[0].content, plan.files[0].content, "the offline write plan re-adopts the artifact's catalog casing")
+  // A REAL prompt drift still lands with the fresh bytes.
+  const drifted = planOverrideSync({ general: { model: "zai/glm", thoughtLevel: "low", prompt: "REVISED role." } }, { dir, recipeFile: GLOBAL, modelLookup: null })
+  const kept = preserveOfflineVariantInPlan(drifted, fs2, (id) => "low", () => true)
+  assert.match(kept.files[0].content, /REVISED role\./, "drift is never masked by the casing preserve")
+})
+
+test("R3-P2-8 the unsupported and offline-nonlegacy branches ALSO disclose an ignored embedded suffix", () => {
+  const onlineFindings = []
+  modelStringFor({ model: "zai/glm#high", thoughtLevel: "max" }, { modelLookup: CATALOG, findings: onlineFindings })
+  assert.ok(onlineFindings.some((f) => /#high/.test(f)), `unsupported branch must name the ignored suffix (got: ${JSON.stringify(onlineFindings)})`)
+  const offlineFindings = []
+  modelStringFor({ model: "zai/glm#high", thoughtLevel: "max" }, { modelLookup: null, findings: offlineFindings })
+  assert.ok(offlineFindings.some((f) => /#high/.test(f)), `offline nonlegacy branch must name the ignored suffix (got: ${JSON.stringify(offlineFindings)})`)
 })

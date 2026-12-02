@@ -40,6 +40,7 @@ import {
 } from "../forge-config-edit.ts"
 import { validatePoolField } from "../forge-config.ts"
 import { MUTATING_TOOLS, PRIMARY_ONLY_WORKER_TOOLS } from "../dispatch-tiers.ts"
+import { splitModelVariant } from "../model-catalog.ts"
 import type { CatalogView } from "./catalog.ts"
 import { catalogFromRows, catalogUnknown, levelOptions, modelOptions, providerOptions } from "./catalog.ts"
 import { documentViewOf, entryListOptions, entryTitle, parseEntryValue, type EntryView, type RecipeFileView } from "./entries.ts"
@@ -832,7 +833,12 @@ export function createForgeConfigEditor(deps: EditorDeps): { open(): Promise<voi
   // ------------------------------------------------------------------
 
   async function pickLevel(model: string | undefined, currentLevel: string | undefined): Promise<string | undefined> {
-    const catalogModel = model && model.includes("/") ? state.catalog.lookup(...splitModelId(model)) : undefined
+    // Review round 3 (P2-8): a manual `p/m#suffix` identity looks up by its
+    // BASE — the suffix is a variant selector, not part of the model id; a
+    // bare-word lookup with the suffix attached misses a catalog-present
+    // model and mislabels it unverified.
+    const lookupBase = model === undefined ? "" : splitModelVariant(model).base
+    const catalogModel = lookupBase.includes("/") ? state.catalog.lookup(...splitModelId(lookupBase)) : undefined
     if (state.catalog.known === false) inform("The host model catalog is unavailable — level support cannot be verified; choices are labelled unverified.", "warning")
     for (;;) {
       const options = levelOptions(catalogModel, CUSTOM_LEVEL_VALUE)
@@ -840,7 +846,7 @@ export function createForgeConfigEditor(deps: EditorDeps): { open(): Promise<voi
       const picked = await ui.select({ title: `Reasoning level${model ? ` for ${model}` : ""}${catalogModel ? "" : " (target model absent from catalog — unverified)"}`, options: current ? [current, ...options] : options })
       if (picked === undefined) return undefined // cancelled — draft unchanged
       if (picked === CUSTOM_LEVEL_VALUE) {
-        const custom = await ui.prompt({ title: "Custom reasoning level (canonical: none|low|medium|high|max, or a native level name)", placeholder: currentLevel ?? "e.g. ultrathought" })
+        const custom = await ui.prompt({ title: "Custom reasoning level (canonical: none|minimal|low|medium|high|xhigh|max, or a native level name)", placeholder: currentLevel ?? "e.g. ultrathought" })
         if (custom === undefined || custom.trim() === "") continue
         return custom.trim().toLowerCase()
       }
@@ -883,7 +889,9 @@ export function createForgeConfigEditor(deps: EditorDeps): { open(): Promise<voi
         const trimmed = manual.trim()
         if (trimmed.includes("/") && !trimmed.startsWith("/") && !trimmed.endsWith("/")) {
           model = trimmed
-          if (state.catalog.lookup(...splitModelId(model)) === undefined) {
+          // Same P2-8 treatment: the catalog answers for the BASE identity;
+          // an embedded `#suffix` never turns a known model "absent".
+          if (state.catalog.lookup(...splitModelId(splitModelVariant(model).base)) === undefined) {
             inform(`${model} is absent from the observed catalog — preserved as an unverified identity.`, "warning")
           }
           break

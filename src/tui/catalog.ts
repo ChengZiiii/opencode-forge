@@ -6,7 +6,8 @@
 // "unverified"), and a missing catalog is UNKNOWN — never an authoritative
 // empty list. The UI discloses both wordings instead of guessing.
 
-import { normalizeCatalog, catalogLookup, levelSupportFor, isVariantDepthWord, type CatalogModel } from "../model-catalog.ts"
+import { normalizeCatalog, catalogLookup, levelSupportFor, LEGACY_OFFLINE_VARIANTS, type CatalogModel } from "../model-catalog.ts"
+import { META_DEPTHS } from "../dispatch-depth.ts"
 import type { SelectOption } from "./contracts.ts"
 
 export type CatalogView = {
@@ -79,7 +80,13 @@ export function levelOptions(model: CatalogModel | undefined, customValue?: stri
       })
     }
   }
-  for (const word of ["none", "low", "medium", "high", "max"]) {
+  // All SEVEN canonical words are listed uniformly — the dictionary is never
+  // a whitelist (change axiom). The wording keeps the disclosure honest
+  // (design D8): never claiming "disabled" for an unconfirmed none, never
+  // remapping max→high, and naming the options-only boundary — without a
+  // native variant the host UI shows Default while Forge enforces the level
+  // via per-spawn chat.params.
+  for (const word of META_DEPTHS) {
     if (model !== undefined && model.variants.some((v) => v.toLowerCase() === word)) continue
     options.push({
       title: word,
@@ -88,8 +95,8 @@ export function levelOptions(model: CatalogModel | undefined, customValue?: stri
         model === undefined
           ? "canonical depth word — target model unknown, level unverified"
           : model.variants.length === 0
-            ? `canonical depth word — model exposes no variant metadata; ${isVariantDepthWord(word) ? "compiles into the model string" : "rides per-spawn chat.params"}`
-            : `not among the observed variants — usable under Forge depth semantics, unverified by the catalog`,
+            ? `canonical depth word — model exposes no variant metadata; unverified (${LEGACY_OFFLINE_VARIANTS.includes(word) ? "compiles into the model string offline" : "rides per-spawn chat.params; host UI may show Default"})`
+            : `not among the observed variants — unverified; rides per-spawn chat.params (host UI may show Default without a native variant)`,
       category: "Canonical depth words",
     })
   }

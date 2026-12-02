@@ -48,9 +48,9 @@ function poolDir(pool, agents) {
 // ---------------------------------------------------------------------------
 // Registration + drift
 
-test("v2 session: prompt/context/compaction/experimental.idle hooks all register", async () => {
+test("v2 session: prompt/experimental.model.resolve/context/compaction/experimental.idle hooks all register", async () => {
   const { state } = await setup(mkdtempSync(join(tmpdir(), "forge-v2-sc-empty-")))
-  assert.deepEqual(state.sessionHooks.map((h) => h.name), ["prompt", "context", "compaction", "experimental.idle"])
+  assert.deepEqual(state.sessionHooks.map((h) => h.name), ["prompt", "experimental.model.resolve", "context", "compaction", "experimental.idle"])
 })
 
 test("v2 session: drift — missing/not-function register nothing; garbage events never throw (fail-open)", async () => {
@@ -61,7 +61,7 @@ test("v2 session: drift — missing/not-function register nothing; garbage event
   }
   const bad = createV2MockContext({ drift: { session: "bad-shape" } })
   await v2Setup(bad.ctx, { anchors: [join(tmpdir(), "forge-v2-sc-none")] })
-  assert.equal(bad.state.sessionHooks.length, 4)
+  assert.equal(bad.state.sessionHooks.length, 5)
   for (const h of bad.state.sessionHooks) {
     for (const garbage of [5, null, "x", [], {}]) {
       await assert.doesNotReject(h.cb(garbage), `${h.name}(${JSON.stringify(garbage)}) must not throw`)
@@ -187,12 +187,46 @@ test("v2 session: depth channel fallback matrix", async (t) => {
     assert.deepEqual(await call("matrix-new", "adaptive", "anthropic", "claude-opus-4-7"), { effort: "xhigh" })
     assert.deepEqual(await call("matrix-old-modelid", "old", "anthropic", "claude-4-6", "modelID"), { thinking: { type: "enabled", budget_tokens: 24576 } })
     assert.deepEqual(await call("matrix-new-modelid", "adaptive", "anthropic", "claude-opus-4-7", "modelID"), { effort: "xhigh" })
-    assert.deepEqual(warn.mock.calls.filter(c => c.arguments.join(" ").includes("[forge:depth]")), [], "valid channels do not emit a finding")
+    const findings = warn.mock.calls.map(c => c.arguments.join(" ")).filter(s => s.includes("[forge:depth]"))
+    assert.equal(findings.length, 5, "each pinned agent discloses unavailable native catalog once, even with a valid options channel")
+    assert.ok(findings.every(s => s.includes("catalog-unavailable")))
     assert.deepEqual(await call("matrix-dead", "dead", "anthropic", "claude-opus-4-6"), {})
     assert.deepEqual(await call("matrix-dead", "dead", "openai", "gpt"), {})
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// Review round 4 P1 (item 2): a cleanup-only FROZEN mode replays every
+// turn through the REAL context hook. The catalog's variant carries a
+// reasoning overlay that the word cannot vouch for (semantic mismatch /
+// settings-body conflict): no stamp, no disable claim — but the competing
+// request-level low the HOST re-supplies on turn 2 must be cleaned AGAIN.
+test("v2 session: frozen cleanup-only (mismatch and conflict) keeps clearing a re-supplied options low on turn 2", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {})
+  const rows = (settings, body) => [{ providerID: "openai", modelID: "gpt", variants: [{ id: "none", ...(settings ? { settings } : {}), ...(body ? { body } : {}) }] }]
+  for (const [label, settings, body] of [
+    ["mismatch", { reasoningEffort: "high" }, undefined],
+    ["conflict", { reasoningEffort: "none" }, { effort: "high" }],
+  ]) {
+    const dir = poolDir(`cln-${label}`, { research: { model: "openai/gpt", thoughtLevel: "none" } })
+    const { ctx, state } = createV2MockContext({ model: { list: async () => rows(settings, body) } })
+    await v2Setup(ctx, { anchors: [dir] })
+    const context = state.sessionHooks.find((h) => h.name === "context")?.cb
+    const call = async (sid) => {
+      const options = { reasoningEffort: "low", temperature: 0.4 }
+      await context({ sessionID: sid, agent: `forge-cln-${label}-research`, model: { providerID: "openai", id: "gpt" }, options })
+      return options
+    }
+    const t1 = await call(`ses-${label}-1`)
+    assert.deepEqual(t1, { temperature: 0.4 }, `${label} turn 1: the competing low is cleaned, unrelated keys kept`)
+    const t2 = await call(`ses-${label}-1`)
+    assert.deepEqual(t2, { temperature: 0.4 }, `${label} turn 2: the RE-SUPPLIED low is cleaned again — the frozen cleanup-only mode replays`)
+    const t3 = await call(`ses-${label}-fresh`)
+    assert.deepEqual(t3, { temperature: 0.4 }, `${label}: a fresh session resolves the same cleanup-only mode`)
+  }
+  const disclosed = warn.mock.calls.map((c) => c.arguments.join(" ")).filter((m) => /DISAGREE on semantics|BOTH carriers/.test(m))
+  assert.ok(disclosed.length >= 1, "the mismatch/conflict finding is disclosed once")
 })
 
 // ---------------------------------------------------------------------------
@@ -219,12 +253,15 @@ test("v2 model pin: identity-equal rewrite preserves the host variant; a model s
     assert.equal(m1.modelID, "glm-5.3", "modelID spelling rewritten too")
     assert.equal(m1.variant, "low", "SAME identity -> the host-resolved variant survives")
     assert.equal(out1.options.reasoningEffort, "low", "thoughtLevel injection unaffected")
-    // Model switch + variant-word depth: the variant is DERIVED from the
-    // recipe's thoughtLevel (a stale variant of a different model never rides).
+    // Model switch + variant-word depth, NO catalog snapshot (review round 3
+    // D3/D6): deriving "#high" from a word the catalog never observed would
+    // fabricate a variant that fails host-side model resolution — the
+    // incoming variant does not case-fold to the word, so it is CLEARED and
+    // the depth rides the options channel instead (offline legacy word).
     const m2 = { providerID: "opencode", id: "tidepool-alpha-free", variant: "minimal" }
     await context({ sessionID: "ses_pin2", agent: "forge-pin-deeper", model: m2 })
     assert.equal(m2.providerID, "glm-coding-worker", "switch: providerID rewritten")
-    assert.equal(m2.variant, "high", "switch + variant word -> variant derived from the recipe depth")
+    assert.equal("variant" in m2, false, "switch + variant word without a catalog snapshot -> the non-matching source variant is cleared, never fabricated")
     // Model switch + NON-variant depth word (xhigh): the old variant is
     // deleted (the previous behavior leg).
     const m3 = { providerID: "opencode", id: "tidepool-alpha-free", variant: "minimal" }
@@ -243,6 +280,306 @@ test("v2 model pin: identity-equal rewrite preserves the host variant; a model s
     // Missing payload model: no throw.
     await assert.doesNotReject(context({ sessionID: "ses_pin6", agent: "forge-pin-pinned" }))
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+async function resolvedRef(hook, event) {
+  const original = event.model
+  const before = { ...original }
+  await hook(event)
+  assert.deepEqual(original, before, "resolve must not mutate the host comparison baseline")
+  return event.model
+}
+
+// experimental.model.resolve (task 3.2 reopen — real-host native-resolve
+// probe 2026-12-02, archive/2026-12-02-joint-fix-e2e/probe-native-resolve.mjs
+// + evidence native-resolve-result.json): the pre-resolution hook is the
+// seam whose model mutations REACH the transport. Official fc31a485
+// session/model-request.ts:275,292-321 builds assistant/wire from the
+// PRE-context resolved model (the context payload's model is observational
+// there), and runner/model.ts:117-128 re-resolves the POST-hook ref for the
+// SAME provider only. These legs replay the real order per request:
+// resolve hook → host resolver → context hook → request, with the
+// assistant/transport BUILT FROM THE RESOLVE RESULT (never only the mutated
+// context payload).
+
+test("v2 resolve hook: same child xhigh over an incoming low — two assistant/transport rounds are built from the resolve result", async () => {
+  const dir = poolDir("nres", { research: { model: "fakeprov/m-var", thoughtLevel: "xhigh" } })
+  v2WiringSeam.resetHostAnchors()
+  const { ctx, state } = createV2MockContext({ model: { list: async () => [{ providerID: "fakeprov", modelID: "m-var", variants: [{ id: "XHigh", settings: { reasoningEffort: "xhigh" } }] }] } })
+  await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find((h) => h.name === "experimental.model.resolve")?.cb
+  const context = state.sessionHooks.find((h) => h.name === "context")?.cb
+  assert.equal(typeof resolve, "function", "experimental.model.resolve is registered")
+  try {
+    for (const turn of [1, 2]) {
+      // Pre-resolution ref (compiled .md / host session selection): #low.
+      const ref = { providerID: "fakeprov", id: "m-var", variant: "low" }
+      const event = { sessionID: "ses_nres", agent: "forge-nres-research", kind: "primary", model: ref }
+      await resolve(event)
+      assert.equal(ref.variant, "low", "the host comparison baseline must remain unchanged")
+      assert.notEqual(event.model, ref, "the hook replaces the model reference")
+      assert.equal(event.model.variant, "XHigh", `turn ${turn}: the resolve result carries the frozen exact catalog casing over the incoming low`)
+      // Mirror the host's comparison against its original ref before resolving.
+      const unchanged = event.model.providerID === ref.providerID && event.model.id === ref.id && event.model.variant === ref.variant
+      const resolved = { ...(unchanged ? ref : event.model) }
+      // Probe fact: the context hook receives the POST-resolve ref and options
+      // carrying only the host default (maxTokens) — no Forge interference.
+      const options = { maxTokens: 4096 }
+      await context({ sessionID: "ses_nres", agent: "forge-nres-research", model: { ...resolved }, options })
+      assert.deepEqual(options, { maxTokens: 4096 }, `turn ${turn}: settings-confirmed overlay keeps options cleanup-only (no second authority, unrelated keys intact)`)
+      // model-request.ts: the assistant record and the wire are built from the
+      // resolve result; the overlay reaches the provider body on its own (G1).
+      const assistantVariant = resolved.variant
+      const wireEffort = ("reasoningEffort" in options ? options.reasoningEffort : undefined) ?? (resolved.variant === "XHigh" ? "xhigh" : resolved.variant)
+      assert.equal(assistantVariant, "XHigh", `turn ${turn}: the assistant model ref rides the resolve result, not the incoming low`)
+      assert.equal(wireEffort, "xhigh", `turn ${turn}: the wire reasoning comes from the resolve result, never the stale incoming low`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v2 resolve hook: fresh none/max/custom ultra project exact catalog casing — none explicit, max never downgraded, an encoded custom overlay is the wire authority", async () => {
+  const dir = poolDir("nresw", {
+    n: { model: "fakeprov/m-var", thoughtLevel: "none" },
+    mx: { model: "fakeprov/m-var", thoughtLevel: "max" },
+    ultra: { model: "fakeprov/m-var", thoughtLevel: "ultra" },
+  })
+  v2WiringSeam.resetHostAnchors()
+  const rows = [{ providerID: "fakeprov", modelID: "m-var", variants: [
+    { id: "none", settings: { reasoningEffort: "none" } },
+    { id: "Max" },
+    { id: "ultra", settings: { reasoningEffort: "high" } },
+  ] }]
+  const { ctx, state } = createV2MockContext({ model: { list: async () => rows } })
+  await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find((h) => h.name === "experimental.model.resolve")?.cb
+  const context = state.sessionHooks.find((h) => h.name === "context")?.cb
+  assert.equal(typeof resolve, "function")
+  try {
+    // none — explicit disable word, settings-encoded overlay: variant set,
+    // options cleanup-only, the wire value IS the overlay's none.
+    const refN = await resolvedRef(resolve, { sessionID: "ses_nresw_none", agent: "forge-nresw-n", kind: "primary", model: { providerID: "fakeprov", id: "m-var" } })
+    assert.equal(refN.variant, "none", "explicit none is set (never aliased to unset)")
+    const optN = { maxTokens: 4096 }
+    await context({ sessionID: "ses_nresw_none", agent: "forge-nresw-n", model: { ...refN }, options: optN })
+    assert.deepEqual(optN, { maxTokens: 4096 }, "encoded none overlay: cleanup-only, no fabricated second payload")
+    // max — exact catalog casing, NEVER downgraded to high; no overlay means
+    // identical-value non-contradiction stamps the word channel too.
+    const refM = await resolvedRef(resolve, { sessionID: "ses_nresw_max", agent: "forge-nresw-mx", kind: "primary", model: { providerID: "fakeprov", id: "m-var" } })
+    assert.equal(refM.variant, "Max", "max projects the catalog's exact casing, not #high")
+    const optM = { maxTokens: 4096 }
+    await context({ sessionID: "ses_nresw_max", agent: "forge-nresw-mx", model: { ...refM }, options: optM })
+    assert.equal(optM.reasoningEffort, "max", "unconfirmed overlay -> the identical word is stamped (G1 request-wins guard)")
+    // custom ultra over an ENCODED high overlay — the overlay is the wire
+    // authority: the word never rides the wire, options stay cleanup-only.
+    const refU = await resolvedRef(resolve, { sessionID: "ses_nresw_ultra", agent: "forge-nresw-ultra", kind: "primary", model: { providerID: "fakeprov", id: "m-var" } })
+    assert.equal(refU.variant, "ultra", "custom word observed -> exact casing set")
+    const optU = { maxTokens: 4096 }
+    await context({ sessionID: "ses_nresw_ultra", agent: "forge-nresw-ultra", model: { ...refU }, options: optU })
+    assert.deepEqual(optU, { maxTokens: 4096 }, "encoded overlay: the word is never written to the wire")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v2 resolve hook: same-model hot edit never drifts a frozen session; a fresh session re-resolves; a same-provider identity swap re-resolves with the FROZEN word", async (t) => {
+  const dir = poolDir("nresf", { research: { model: "fakeprov/m-a", thoughtLevel: "high" } })
+  v2WiringSeam.resetHostAnchors()
+  const rows = [
+    { providerID: "fakeprov", modelID: "m-a", variants: [{ id: "high" }] },
+    { providerID: "fakeprov", modelID: "m-b", variants: [{ id: "high" }, { id: "none", settings: { reasoningEffort: "none" } }] },
+  ]
+  const { ctx, state } = createV2MockContext({ model: { list: async () => rows } })
+  await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find((h) => h.name === "experimental.model.resolve")?.cb
+  const context = state.sessionHooks.find((h) => h.name === "context")?.cb
+  assert.equal(typeof resolve, "function")
+  const warn = t.mock.method(console, "warn", () => {})
+  try {
+    // Turn 1 — fresh resolution of the high pin on m-a.
+    const ref1 = { providerID: "fakeprov", id: "m-a", variant: "high" }
+    await resolve({ sessionID: "ses_nresf", agent: "forge-nresf-research", kind: "primary", model: ref1 })
+    assert.equal(ref1.variant, "high")
+    const opt1 = { maxTokens: 4096 }
+    await context({ sessionID: "ses_nresf", agent: "forge-nresf-research", model: { ...ref1 }, options: opt1 })
+    assert.equal(opt1.reasoningEffort, "high", "no overlay -> the identical word is stamped")
+    // Hot edit the SAME model to none and SWAP the pin to m-b in one edit.
+    writeFileSync(join(dir, ".opencode", "forge.json"), JSON.stringify({ pool: "nresf", agents: { research: { model: "fakeprov/m-b", thoughtLevel: "none" } } }))
+    utimesSync(join(dir, ".opencode", "forge.json"), 1700000000, 1700000000)
+    // Turn 2 — the host re-supplies the OLD ref (#high on m-a). The swap is
+    // atomic: new identity m-b, variant derived from the FROZEN word "high"
+    // (never the hot-edited "none"), so m-b#high — not #none.
+    const ref2 = await resolvedRef(resolve, { sessionID: "ses_nresf", agent: "forge-nresf-research", kind: "primary", model: { providerID: "fakeprov", id: "m-a", variant: "high" } })
+    assert.equal(ref2.id, "m-b", "same-provider pin swap re-routes the resolve ref")
+    assert.equal(ref2.variant, "high", "the swap uses the FROZEN word, not the hot-edited none")
+    const opt2 = { maxTokens: 4096 }
+    await context({ sessionID: "ses_nresf", agent: "forge-nresf-research", model: { ...ref2 }, options: opt2 })
+    assert.equal(opt2.reasoningEffort, "high", "the options stamp follows the frozen word too (never the none disable form)")
+    assert.equal(v2WiringSeam.sessionDepths.get("ses_nresf").modelKey, "fakeprov/m-b", "the frozen entry moved atomically to the new identity")
+    assert.equal(v2WiringSeam.sessionDepths.get("ses_nresf").thoughtLevel, "high", "the word stays frozen")
+    // A fresh session resolves the hot-edited recipe (m-b #none encoded).
+    const ref3 = await resolvedRef(resolve, { sessionID: "ses_nresf_fresh", agent: "forge-nresf-research", kind: "primary", model: { providerID: "fakeprov", id: "m-a" } })
+    assert.equal(ref3.id, "m-b", "fresh session resolves the new pin")
+    assert.equal(ref3.variant, "none", "fresh session projects the current recipe word")
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_nresf_fresh"), false, "resolve alone never freezes")
+    await context({ sessionID: "ses_nresf_fresh", agent: "forge-nresf-research", model: { ...ref3 }, options: {} })
+    // The ONLY disclosure is the bounded once-per-agent UNVERIFIED-none note
+    // on the unknown relay (G4b discipline); the frozen replay legs add none.
+    const findings = warn.mock.calls.map((c) => c.arguments.join(" ")).filter((s) => s.includes("[forge:depth]"))
+    assert.equal(findings.length, 1, "exactly one bounded finding, recorded once")
+    assert.match(findings[0], /forge-nresf-research/, "the finding names the agent")
+    assert.match(findings[0], /UNVERIFIED/, "the fresh none resolution discloses the unverified relay")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v2 resolve hook: title/generate/compaction never freeze or pollute the primary; non-forge and garbage payloads are untouched; cross-provider pins leave the ref to the host; dispose releases the registration", async () => {
+  const dir = poolDir("nresk", { research: { model: "fakeprov/m-var", thoughtLevel: "xhigh" } })
+  v2WiringSeam.resetHostAnchors()
+  const { ctx, state } = createV2MockContext({ model: { list: async () => [{ providerID: "fakeprov", modelID: "m-var", variants: [{ id: "XHigh" }] }] } })
+  const cleanup = await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find((h) => h.name === "experimental.model.resolve")?.cb
+  const context = state.sessionHooks.find((h) => h.name === "context")?.cb
+  assert.equal(typeof resolve, "function")
+  try {
+    // Non-primary kinds: no mutation, no pre-freeze.
+    for (const kind of ["title", "generate", "compaction"]) {
+      const ref = { providerID: "fakeprov", id: "m-var", variant: "low" }
+      const event = { sessionID: `ses_k_${kind}`, agent: "forge-nresk-research", kind, model: ref }
+      await resolve(event)
+      assert.equal(event.model, ref, `${kind} never replaces the ref`)
+      assert.equal(ref.variant, "low", `${kind} kind never mutates the ref`)
+      assert.equal(v2WiringSeam.sessionDepths.get(`ses_k_${kind}`), undefined, `${kind} kind never freezes the session`)
+    }
+    // The first PRIMARY on a kind-touched session still resolves FRESH.
+    const refP = await resolvedRef(resolve, { sessionID: "ses_k_title", agent: "forge-nresk-research", kind: "primary", model: { providerID: "fakeprov", id: "m-var", variant: "low" } })
+    assert.equal(refP.variant, "XHigh", "the earlier title call left no frozen state to replay")
+    // Non-forge agent: untouched.
+    const refB = { providerID: "fakeprov", id: "m-var", variant: "low" }
+    const eventB = { sessionID: "ses_k_build", agent: "build", kind: "primary", model: refB }
+    await resolve(eventB)
+    assert.equal(eventB.model, refB, "non-forge agents never replace the ref")
+    assert.equal(refB.variant, "low", "non-forge agents are not touched")
+    // Garbage payloads never throw (fail-soft, same belt as context).
+    for (const garbage of [5, null, "x", [], {}]) await assert.doesNotReject(resolve(garbage))
+    // Cross-provider pin: the official resolve re-route is SAME-PROVIDER only
+    // (runner/model.ts:125-128 — a different providerID means the host's own
+    // ModelUnavailableError), so the hook leaves the ref to the host instead
+    // of faking a wire effect; its matching context explicitly skips depth.
+    const refX = { providerID: "otherprov", id: "o-model", variant: "low" }
+    const eventX = { sessionID: "ses_k_x", agent: "forge-nresk-research", kind: "primary", model: refX }
+    await resolve(eventX)
+    assert.equal(eventX.model, refX, "cross-provider never replaces the ref")
+    const optionsX = { reasoningEffort: "low", maxTokens: 4096 }
+    await context({ sessionID: "ses_k_x", agent: "forge-nresk-research", model: refX, options: optionsX })
+    assert.deepEqual(optionsX, { reasoningEffort: "low", maxTokens: 4096 }, "cross-provider context skips depth rather than fake-routing")
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_k_x"), false)
+    assert.deepEqual(refX, { providerID: "otherprov", id: "o-model", variant: "low" }, "cross-provider: the ref rides the host selection untouched")
+    const mX = { providerID: "otherprov", id: "o-model" }
+    await context({ sessionID: "ses_k_x2", agent: "forge-nresk-research", model: mX, options: {} })
+    assert.equal(mX.providerID, "fakeprov", "the context hook still rewrites its own payload (existing pin contract)")
+    assert.equal(mX.id, "m-var")
+    // Dispose releases the resolve registration with the siblings.
+    assert.equal(typeof cleanup, "function", "setup returns the combined cleanup")
+    await cleanup()
+    assert.ok(state.sessionHookDisposed.includes("experimental.model.resolve"), "the resolve registration is disposed on cleanup")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v2 resolve candidate: one request keeps its recipe snapshot; failed resolution never freezes", async () => {
+  const dir = poolDir("race", { worker: { model: "fakeprov/m-a", thoughtLevel: "high" } })
+  v2WiringSeam.resetHostAnchors()
+  const { ctx, state } = createV2MockContext({ model: { list: async () => [
+    { providerID: "fakeprov", id: "m-a", variants: [{ id: "high" }] },
+    { providerID: "fakeprov", id: "m-b", variants: [{ id: "high" }, { id: "none", settings: { reasoningEffort: "none" } }] },
+  ] } })
+  const cleanup = await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find(h => h.name === "experimental.model.resolve").cb
+  const context = state.sessionHooks.find(h => h.name === "context").cb
+  let edit = 0
+  const recipe = agents => {
+    const path = join(dir, ".opencode", "forge.json")
+    writeFileSync(path, JSON.stringify({ pool: "race", agents }))
+    utimesSync(path, 1700000100 + ++edit, 1700000100 + edit)
+  }
+  const request = sid => ({ sessionID: sid, agent: "forge-race-worker", kind: "primary", model: { providerID: "fakeprov", id: "m-a" } })
+  try {
+    const first = request("ses_race")
+    await resolve(first)
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_race"), false)
+    recipe({ worker: { model: "fakeprov/m-b", thoughtLevel: "none" } })
+    const options = { reasoningEffort: "low", maxTokens: 4096 }
+    await context({ ...first, model: { ...first.model }, options })
+    assert.equal(options.reasoningEffort, "high", "context consumes A's decision, not hot-edited B/none")
+    assert.equal(v2WiringSeam.sessionDepths.get("ses_race").modelKey, "fakeprov/m-a")
+    const next = request("ses_race")
+    await resolve(next)
+    assert.equal(next.model.id, "m-b")
+    assert.equal(next.model.variant, "high", "next request changes identity using the frozen word")
+
+    const failed = request("ses_failed_resolve")
+    await resolve(failed)
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_failed_resolve"), false)
+    recipe({ worker: { model: "fakeprov/m-a", thoughtLevel: "high" } })
+    const retry = request("ses_failed_resolve")
+    await resolve(retry)
+    assert.equal(retry.model.id, "m-a")
+    assert.equal(retry.model.variant, "high", "unconfirmed candidate cannot freeze the failed attempt")
+    await context({ ...retry, model: { ...retry.model }, options: {} })
+    assert.equal(v2WiringSeam.sessionDepths.get("ses_failed_resolve").thoughtLevel, "high")
+
+    recipe({ worker: {} })
+    const unpinned = request("ses_nopin_race")
+    await resolve(unpinned)
+    recipe({ worker: { model: "fakeprov/m-b", thoughtLevel: "none" } })
+    const bare = { ...unpinned.model }
+    const bareOptions = { maxTokens: 4096 }
+    await context({ ...unpinned, model: bare, options: bareOptions })
+    assert.deepEqual(bare, { providerID: "fakeprov", id: "m-a" })
+    assert.deepEqual(bareOptions, { maxTokens: 4096 })
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_nopin_race"), false, "no-pin snapshot cannot freeze newly added B")
+    const later = request("ses_nopin_race")
+    await resolve(later)
+    assert.equal(later.model.id, "m-b")
+    assert.equal(later.model.variant, "none")
+  } finally {
+    await cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v2 resolve candidate: wrong agent preserves candidate, changed actual model skips depth", async () => {
+  const dir = poolDir("pair", { worker: { model: "fakeprov/m-a", thoughtLevel: "high" } })
+  v2WiringSeam.resetHostAnchors()
+  const { ctx, state } = createV2MockContext({ model: { list: async () => [{ providerID: "fakeprov", id: "m-a", variants: [{ id: "high" }] }] } })
+  const cleanup = await v2Setup(ctx, { anchors: [dir] })
+  const resolve = state.sessionHooks.find(h => h.name === "experimental.model.resolve").cb
+  const context = state.sessionHooks.find(h => h.name === "context").cb
+  try {
+    const event = { sessionID: "ses_pair", agent: "forge-pair-worker", kind: "primary", model: { providerID: "fakeprov", id: "m-a" } }
+    await resolve(event)
+    await context({ ...event, agent: "build", options: {} })
+    assert.equal(v2WiringSeam.sessionDepths.has("ses_pair"), false)
+    const options = { maxTokens: 4096 }
+    await context({ ...event, model: { ...event.model }, options })
+    assert.equal(options.reasoningEffort, "high", "wrong agent did not consume the candidate")
+    const frozen = v2WiringSeam.sessionDepths.get("ses_pair")
+    await resolve(event)
+    const changed = { providerID: "fakeprov", id: "another-model", variant: "low" }
+    const changedOptions = { reasoningEffort: "low", maxTokens: 4096 }
+    await context({ ...event, model: changed, options: changedOptions })
+    assert.deepEqual(changed, { providerID: "fakeprov", id: "another-model", variant: "low" })
+    assert.deepEqual(changedOptions, { reasoningEffort: "low", maxTokens: 4096 })
+    assert.equal(v2WiringSeam.sessionDepths.get("ses_pair"), frozen, "mismatch cannot commit or replace freeze")
+  } finally {
+    await cleanup()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -571,7 +908,9 @@ test("v2 depth catalog: actual setup snapshot drives word/toggle channels, Anthr
   assert.deepEqual(await call("legacyminimal"), { thinking: { type: "enabled", budget_tokens: 1024 } })
   assert.deepEqual(await call("auto"), {})
   const findings = warn.mock.calls.map(c => c.arguments.join(" ")).filter(s => s.includes("[forge:depth]"))
-  assert.equal(findings.length, 3)
+  assert.equal(findings.length, 13, "one bounded native-catalog degradation finding per pinned agent, never for inherited auto")
+  assert.ok(findings.every(s => s.includes("catalog-unavailable")))
+  assert.equal(new Set(findings.map(s => s.split(": ")[0])).size, 13, "repeat requests do not duplicate agent findings")
   for (const agent of ["toggle", "silent"]) assert.ok(findings.some(s => s.includes(`forge-catalog-depth-${agent}`) && /high/.test(s) && /toggle/.test(s)))
   assert.ok(findings.some(s => s.includes("forge-catalog-depth-glm") && /xhigh/.test(s) && /toggle/.test(s)))
 })
@@ -595,10 +934,15 @@ test("v2 depth freeze: hot word fix and model swap reach fresh sessions only", a
   const file = join(dir, ".opencode", "forge.json")
   writeFileSync(file, JSON.stringify({ pool: "fresh-depth", agents: { fix: { model: legacy, thoughtLevel: "high" }, swap: { model: "openai/gpt", thoughtLevel: "ultra" } } }))
   utimesSync(file, 1700000000, 1700000000)
-  for (const agent of ["fix", "swap"]) {
-    assert.deepEqual(await call(agent, "old"), {})
-    assert.equal(v2WiringSeam.sessionDepths.get(`fresh-${agent}-old`).translation, null)
-  }
+  // After the hot edit (review round 3 P1-1 semantics): fix-old keeps the
+  // SAME pinned model — frozen replay wins, the hot word fix reaches fresh
+  // sessions only. swap-old changed the PINNED MODEL IDENTITY — the entry
+  // re-resolves ATOMICALLY with the session's FROZEN word ("ultra", never
+  // the hot-edited word) against the new model.
+  assert.deepEqual(await call("fix", "old"), {}, "same-pin frozen replay: hot word fix does not reach the running session")
+  assert.equal(v2WiringSeam.sessionDepths.get("fresh-fix-old").translation, null)
+  assert.deepEqual(await call("swap", "old"), { reasoningEffort: "ultra" }, "pinned-model swap re-resolves with the FROZEN word against the new identity")
+  assert.equal(v2WiringSeam.sessionDepths.get("fresh-swap-old").translation?.word, "ultra", "the swap replays the frozen word, not the hot-edited one")
   assert.deepEqual(await call("fix", "new"), { thinking: { type: "enabled", budget_tokens: 24576 } })
   assert.deepEqual(await call("swap", "new"), { reasoningEffort: "ultra" })
   const findings = warn.mock.calls.map(c => c.arguments.join(" ")).filter(s => s.includes("[forge:depth]"))
